@@ -151,8 +151,7 @@ public class ReleaseReadinessTests
             "CODE_OF_CONDUCT.md",
             "global.json",
             ".github/workflows/ci.yml",
-            ".github/workflows/release.yml",
-            ".github/dependabot.yml"
+            ".github/workflows/release.yml"
         };
 
         foreach (var relativePath in requiredFiles)

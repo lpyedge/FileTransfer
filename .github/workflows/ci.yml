@@ -19,6 +19,8 @@ jobs:
         include:
           - os: ubuntu-latest
             rid: linux-x64
+          - os: macos-15
+            rid: osx-arm64
           - os: windows-latest
             rid: win-x64
     steps:
@@ -45,8 +47,12 @@ jobs:
       - name: Smoke test Native AOT
         shell: pwsh
         run: |
-          if ($IsWindows) { chcp 65001 | Out-Null }
-          python scripts/test-native-publish.py artifacts/${{ matrix.rid }}
+          if ($IsWindows) {
+            chcp 65001 | Out-Null
+            python scripts/test-native-publish.py artifacts/${{ matrix.rid }}
+          } else {
+            python3 scripts/test-native-publish.py artifacts/${{ matrix.rid }}
+          }
 
       - name: Upload test results
         if: always()

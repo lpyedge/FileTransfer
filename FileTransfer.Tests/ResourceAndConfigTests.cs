@@ -178,8 +178,10 @@ public class ResourceAndConfigTests
         Assert.Equal(30000, prepared.CopyStallTimeoutMs);
     }
 
-    [Fact]
-    public void P2_4_NetworkMountDetection_DisablesWatcherInAutoMode()
+    public static bool IsLinux => OperatingSystem.IsLinux();
+
+    [Fact(Skip = "Requires Linux path semantics.", SkipUnless = nameof(IsLinux))]
+    public void LinuxNetworkMountDetection_DisablesWatcherInAutoMode()
     {
         const string fakeMounts = """
             /dev/sda1 / ext4 rw,relatime 0 0
@@ -198,5 +200,21 @@ public class ResourceAndConfigTests
         Assert.True(FileWatcherManager.ShouldUsePollingOnly(autoNetwork, _ => fakeMounts));
         Assert.False(FileWatcherManager.ShouldUsePollingOnly(forcedOn, _ => fakeMounts));
         Assert.True(FileWatcherManager.ShouldUsePollingOnly(forcedOff, _ => fakeMounts));
+    }
+
+    [Fact]
+    public void UncPath_UsesPollingInAutoModeAndRespectsWatcherOverrides()
+    {
+        const string source = @"\\nas01\share\inbox";
+        var settings = new SyncOptions { SourceRoot = source, Watcher = WatcherMode.Auto };
+
+        Assert.True(FileWatcherManager.IsNetworkPath(source));
+        Assert.True(FileWatcherManager.ShouldUsePollingOnly(settings));
+
+        settings.Watcher = WatcherMode.On;
+        Assert.False(FileWatcherManager.ShouldUsePollingOnly(settings));
+
+        settings.Watcher = WatcherMode.Off;
+        Assert.True(FileWatcherManager.ShouldUsePollingOnly(settings));
     }
 }
