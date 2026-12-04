@@ -7,14 +7,12 @@ internal static class FileProcessingRules
                 .Select(PathHelper.NormalizeExtension),
             StringComparer.OrdinalIgnoreCase);
 
-    public static bool ShouldProcess(string path, IReadOnlyCollection<string> normalizedFileExtensions, ILogger logger)
+    /// <summary>
+    /// Name-only extension filter that performs zero filesystem I/O (safe on watcher dispatcher threads).
+    /// Directory paths are ignored later by the worker when it stats the source path through IoGuard.
+    /// </summary>
+    public static bool ShouldProcessNameOnly(string path, IReadOnlyCollection<string> normalizedFileExtensions, ILogger logger)
     {
-        if (Directory.Exists(path))
-        {
-            logger.LogDebug(LogText.Get("DirectoryChangeIgnored"), path);
-            return false;
-        }
-
         if (normalizedFileExtensions.Count == 0)
         {
             return true;
@@ -29,6 +27,9 @@ internal static class FileProcessingRules
         logger.LogDebug(LogText.Get("ExtensionSkipped"), path);
         return false;
     }
+
+    public static bool ShouldProcess(string path, IReadOnlyCollection<string> normalizedFileExtensions, ILogger logger) =>
+        ShouldProcessNameOnly(path, normalizedFileExtensions, logger);
 
     public static bool IsEventEnabled(FileChangeKind watcherEvent, SyncOptions settings) => watcherEvent switch
     {

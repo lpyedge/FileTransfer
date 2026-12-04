@@ -50,18 +50,4 @@ public class StagingFileCopierTests
         Assert.False(File.Exists(staging));
     }
 
-    [Fact]
-    public async Task HashMode_ReturnsHashOfStagedBytes()
-    {
-        using var temp = new TempRoot();
-        var source = temp.GetPath("source.txt");
-        var staging = temp.GetPath("destination.tmp");
-        await File.WriteAllTextAsync(source, "payload", TestContext.Current.CancellationToken);
-        var stamp = new SourceFileStamp(7, File.GetLastWriteTimeUtc(source));
-
-        var result = await new StagingFileCopier().CopyAsync(source, stamp, staging, new SyncOptions { ComparisonMode = ComparisonMode.Hash }, TestContext.Current.CancellationToken);
-
-        Assert.NotNull(result.ContentHash);
-        Assert.Equal(7, new FileInfo(staging).Length);
-    }
 }

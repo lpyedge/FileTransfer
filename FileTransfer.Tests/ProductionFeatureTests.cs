@@ -115,28 +115,6 @@ public class ProductionFeatureTests
         });
     }
 
-    [Fact]
-    public async Task HashComparison_StoresFingerprintHash()
-    {
-        using var temp = new TempRoot();
-        var settings = CreateRule(temp, "hash");
-        settings.ComparisonMode = ComparisonMode.Hash;
-        settings.WatchEvents.Deleted = true;
-
-        await WithServiceAsync(new[] { settings }, async service =>
-        {
-            var sourceDir = Path.Combine(settings.SourceRoot, "A1");
-            Directory.CreateDirectory(sourceDir);
-            var sourceFile = Path.Combine(sourceDir, "hash.txt");
-            await File.WriteAllTextAsync(sourceFile, "payload", TestContext.Current.CancellationToken);
-
-            var destFile = Path.Combine(settings.TargetRoots[0], "Mapped", "M_hash.txt");
-            await WaitForFileContentAsync(destFile, "payload", TimeSpan.FromSeconds(5));
-            await WaitForConditionAsync(
-                () => TryGetFingerprint(service, sourceFile, out var fingerprint) && GetFingerprintHash(fingerprint!) is { Length: > 0 },
-                TimeSpan.FromSeconds(5));
-        });
-    }
 
     [Fact]
     public async Task MultipleRules_RunIndependently()
@@ -294,6 +272,8 @@ public class ProductionFeatureTests
         FileNamePrefix = "M_",
         IncludeSubdirectories = true,
         OverwriteExisting = true,
+        SkipInitialScan = false,
+        CoalesceMs = 50,
         ComparisonMode = ComparisonMode.LengthAndTimestamp,
         ReadySignal = new ReadySignalOptions
         {

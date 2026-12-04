@@ -11,11 +11,11 @@
 - 支援多 rule、多 source root、多 target root。
 - target mode: `FirstAvailable` / `AllHealthyTargets`。
 - ready signal: `StableSize` / `RenameOnly` / `DoneFile`。
-- 預設驗證為輕量的 `LengthAndTimestamp`，必要時可用 `Hash`。
+- 驗證依據為檔案長度與修改時間。
 - 每一路徑採 Latest-Wins 排程：重複事件會合併，但最新版本不會遺失。
 - reconciliation 可修復漏掉的 watcher 事件、缺失 target、過期 target。
 - 動態路徑快取採用 memory LRU + append-only journal/snapshot。
-- `skipInitialScan` 會把啟動時已存在的檔案寫入 `paths.stateDir/<ruleId>/initial-scan-skipped-files.journal`。保留這個檔案就會一直跳過；日後刪掉它，先前被跳過的舊檔才會重新同步。
+- `skipInitialScan` 預設為 `true`。啟動掃描會將修改時間早於啟動的檔案記錄在 `paths.stateDir/<ruleId>/initial-scan-skipped-files.journal`。保留日誌可維持跳過清單。刪除日誌後，記錄的路徑可重新同步。
 - 可設定 state/log 目錄。
 - runtime log 支援 `auto` / `en` / `ja` / `zh-Hant`。
 - 適合 Windows Service 與 Linux systemd 部署。
@@ -141,35 +141,26 @@ Windows Service 或 systemd 下可能與目前登入使用者語言不同；生�
 | `FirstAvailable` | 只複製到第一個健康 target。 |
 | `AllHealthyTargets` | 複製到所有健康 target；恢復後的 target 由 reconciliation 補齊。 |
 
-`PrimaryAndBackup` 因成功語義不清楚已移除。
-
 ### ready signal
 
 | Mode | 用途 |
 |---|---|
 | `StableSize` | 預設。等待檔案大小與更新時間穩定。 |
 | `RenameOnly` | 生產者先寫暫存檔，完成後 rename。 |
-| `DoneFile` | 等待 `file.csv.done` 之類的完成標記。 |
+| `DoneFile` | 需要 `file.csv.done` 等完成標記，並確認來源檔案已穩定。 |
 
-### verification mode
+### 驗證
 
-| Mode | 成本 | 備註 |
-|---|---:|---|
-| `LengthAndTimestamp` | 低 | 預設、建議值。 |
-| `Hash` | 高 | 較強驗證，但在 NAS/SMB 上成本較高。 |
+在 `LengthAndTimestamp` 模式下，對帳會將長度相同且修改時間等於或晚於來源的目標檔視為已同步。
 
 ### 刪除事件與 target 暫存檔
 
-`watchEvents.deleted` 只控制是否接收 source 端的刪除事件。
+同步來源刪除事件需開啟檔案監看，並設定 `watchEvents.deleted: true`。設定 `deleteSourceAfterCopy: true` 時，會略過來源刪除事件。
 `backupDeletedTargetsToTrash` 預設為 `false`。維持預設時，刪除事件只會清除 runtime 的刪除狀態，既有 target 檔會保留原位；只有明確設成 `true` 時，對應 target 檔才會搬到 `.trash`。
 
-target 狀態只由真實複製結果驅動；目標寫入失敗採指數退避，不會建立 probe 檔，也不以 ACL 預判。
-
-複製固定長度快照，先驗證同層唯一 `.tmp` staging 再原子提交。來源變更會取消舊 generation；Hash 模式可偵測同長度內容覆蓋。`OverwriteExisting=false` 不可與 `DeleteSourceAfterCopy=true` 合用。
+複製固定長度快照，先驗證同層唯一 `.tmp` staging 再原子提交。來源長度或修改時間變更時會取消舊版本。`OverwriteExisting=false` 不可與 `DeleteSourceAfterCopy=true` 合用。
 
 ## Windows Service 註冊
-
-FileTransfer 不再提供 `.bat` 安裝檔。請明確指定安裝路徑與設定檔路徑。
 
 PowerShell:
 
@@ -256,8 +247,7 @@ dotnet test FileTransfer.sln -c Release --no-build
 - 不會任意刪除 target root 中的孤兒檔案。
 - 不提供多個服務實例之間的分散式鎖定。
 - FileSystemWatcher 事件只是提示；reconciliation 是恢復機制。
-- `Hash` 驗證在大檔案與 NAS/SMB 上可能很耗資源。
-- YAML schema 目前是 `version: 2`。破壞性變更會記錄在 [CHANGELOG.md](CHANGELOG.md)。
+- YAML schema 為 `version: 2`。
 
 ## 相關文件
 
@@ -266,3 +256,13 @@ dotnet test FileTransfer.sln -c Release --no-build
 - [CONTRIBUTING.md](CONTRIBUTING.md)
 - [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+
+## 逾時、暫存檔清理與輪詢
+
+受保護的檔案系統操作使用 `ioTimeoutMs`、`copyStallTimeoutMs` 與各端點的作業上限 `maxAbandonedPerEndpoint`。逾時後仍在執行的作業也計入上限。端點退避期滿時會放行一次探測操作。
+
+傳輸、刪除來源、移至 `.trash` 和就緒檢查的重試會延後排入佇列。對帳看門狗依據掃描進度與 `reconcileHardTimeoutMs` 重新啟動停滯的掃描。
+
+對帳會在列出的目標目錄內回收超過 `tmpMaxAgeMs`、尚未登記且名稱符合 `*.<32 位十六進位>.tmp` 的暫存檔。服務停止時，FileTransfer 會在時限內嘗試刪除已登記的暫存檔。
+
+`watcher: auto` 偵測到 Windows UNC 路徑、網路磁碟機或 Linux SMB/NFS 掛載等網路來源時會改用輪詢。未設定 `reconciliationIntervalMs` 時，純輪詢模式每 15 秒對帳一次，檔案監看模式每 60 秒對帳一次。

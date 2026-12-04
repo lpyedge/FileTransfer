@@ -181,51 +181,7 @@ public class LatestPathWorkSchedulerTests
         Assert.Equal(2, item.Generation);
     }
 
-    [Fact]
-    public async Task ObservePresent_SameStampDoesNotIncrementGeneration()
-    {
-        var stamp = new SourceFileStamp(4, new DateTime(2026, 7, 27, 0, 0, 0, DateTimeKind.Utc));
-        var ran = new TaskCompletionSource<PathWorkItem>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var scheduler = new LatestPathWorkScheduler(new ListLogger(), 1, (item, _) =>
-        {
-            ran.TrySetResult(item);
-            return Task.CompletedTask;
-        });
 
-        scheduler.ObservePresent("one.txt", stamp, "reconcile", TestContext.Current.CancellationToken);
-        scheduler.ObservePresent("one.txt", stamp, "reconcile", TestContext.Current.CancellationToken);
-        scheduler.RequestCopy("one.txt", "reconcile", TestContext.Current.CancellationToken);
-
-        var item = await ran.Task.WaitAsync(TestContext.Current.CancellationToken);
-        Assert.Equal(0, item.Generation);
-    }
-
-    [Fact]
-    public async Task ObservePresent_ChangedStampCancelsAndRequeues()
-    {
-        var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var latestRan = new TaskCompletionSource<PathWorkItem>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var first = new SourceFileStamp(4, new DateTime(2026, 7, 27, 0, 0, 0, DateTimeKind.Utc));
-        var second = new SourceFileStamp(5, first.LastWriteUtc.AddSeconds(1));
-        using var scheduler = new LatestPathWorkScheduler(new ListLogger(), 1, async (item, token) =>
-        {
-            if (item.Generation == 0)
-            {
-                firstStarted.TrySetResult();
-                await Task.Delay(Timeout.Infinite, token);
-            }
-
-            latestRan.TrySetResult(item);
-        });
-
-        scheduler.ObservePresent("one.txt", first, "reconcile", TestContext.Current.CancellationToken);
-        scheduler.RequestCopy("one.txt", "reconcile", TestContext.Current.CancellationToken);
-        await firstStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
-        scheduler.ObservePresent("one.txt", second, "reconcile", TestContext.Current.CancellationToken);
-
-        var item = await latestRan.Task.WaitAsync(TestContext.Current.CancellationToken);
-        Assert.Equal(1, item.Generation);
-    }
 
     [Fact]
     public async Task Dispose_CancelsWorkersAndActiveHandler()

@@ -8,6 +8,7 @@ internal sealed class TargetHealthRegistry
     private readonly object _sync = new();
     private readonly Dictionary<string, TargetAttemptState> _states = new(PathKeyComparer.Comparer);
     private readonly HashSet<string> _configuredTargets = new(PathKeyComparer.Comparer);
+    private readonly HashSet<string> _probingTargets = new(PathKeyComparer.Comparer);
     private readonly ILogger _logger;
     private bool _hasSynchronizedTargets;
 
@@ -22,6 +23,7 @@ internal sealed class TargetHealthRegistry
         {
             _states.Clear();
             _configuredTargets.Clear();
+            _probingTargets.Clear();
             _hasSynchronizedTargets = false;
         }
 
@@ -45,6 +47,7 @@ internal sealed class TargetHealthRegistry
                 if (!desired.Contains(existing))
                 {
                     _states.Remove(existing);
+                    _probingTargets.Remove(existing);
                 }
             }
 
@@ -59,7 +62,47 @@ internal sealed class TargetHealthRegistry
     {
         lock (_sync)
         {
-            return !_states.TryGetValue(target, out var state) || now >= state.NextAttemptUtc;
+            if (!_states.TryGetValue(target, out var state) || state.ConsecutiveFailures == 0)
+            {
+                return true;
+            }
+
+            return now >= state.NextAttemptUtc && !_probingTargets.Contains(target);
+        }
+    }
+
+    public bool TryAcquireProbe(string target, DateTimeOffset now, out bool isProbe)
+    {
+        lock (_sync)
+        {
+            if (!_states.TryGetValue(target, out var state) || state.ConsecutiveFailures == 0)
+            {
+                isProbe = false;
+                return true;
+            }
+
+            if (now < state.NextAttemptUtc || _probingTargets.Contains(target))
+            {
+                isProbe = false;
+                return false;
+            }
+
+            _probingTargets.Add(target);
+            isProbe = true;
+            return true;
+        }
+    }
+
+    public void ReleaseProbe(string target)
+    {
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            return;
+        }
+
+        lock (_sync)
+        {
+            _probingTargets.Remove(target);
         }
     }
 
@@ -95,6 +138,7 @@ internal sealed class TargetHealthRegistry
         var recovered = false;
         lock (_sync)
         {
+            _probingTargets.Remove(target);
             if (_hasSynchronizedTargets && !_configuredTargets.Contains(target))
             {
                 return;
@@ -126,8 +170,8 @@ internal sealed class TargetHealthRegistry
         var enteringFailure = false;
         lock (_sync)
         {
-            // Once configuration has supplied the target set, a result that
-            // arrives after a target was removed is stale and must not revive it.
+            _probingTargets.Remove(target);
+            // After target synchronization, health results apply only to configured targets.
             if (_hasSynchronizedTargets && !_configuredTargets.Contains(target))
             {
                 return;

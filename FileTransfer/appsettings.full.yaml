@@ -1,6 +1,6 @@
 # FileTransfer full configuration example.
 #
-# FileTransfer is YAML-only. appsettings.json is intentionally not supported.
+# FileTransfer reads configuration from YAML.
 # Most deployments only need:
 #   paths.stateDir / paths.logDir, if the defaults are not suitable
 #   logging.language, if you want deterministic log language
@@ -30,9 +30,8 @@ rules:
       - C:\Inbox
 
     # Supported values:
-    #   FirstAvailable   - succeed after one target copy commits
-    #   AllHealthyTargets - copy to every configured target; reconciliation fills delayed targets later
-    # Removed intentionally: PrimaryAndBackup.
+    #   FirstAvailable copies to the first available target that accepts the file.
+    #   AllHealthyTargets copies to available targets. Reconciliation fills gaps when targets recover.
     targetRoots:
       - \\NAS01\Scanner
       - \\NAS02\Scanner
@@ -51,52 +50,54 @@ rules:
     includeSubdirectories: true
     overwriteExisting: true
     deleteSourceAfterCopy: false
-    # When true, files that already exist at startup are recorded in a persistent skip journal.
-    # The file lives under paths.stateDir/<ruleId>/initial-scan-skipped-files.journal.
-    # Keep the journal file to preserve the skip list; delete it later to allow those files to sync.
-    skipInitialScan: false
+    # The startup scan records listed source files with modification times before startup.
+    # FileTransfer skips paths recorded in paths.stateDir/<ruleId>/initial-scan-skipped-files.journal.
+    # Delete the journal to make those paths eligible for synchronization.
+    skipInitialScan: true
 
-    # Supported values: LengthAndTimestamp, Hash.
-    # Default/recommended: LengthAndTimestamp.
-    # Hash is stronger but costs more CPU and disk IO.
+    # LengthAndTimestamp considers a target current when its length matches and its
+    # modification time is at least as recent as the source modification time.
     verificationMode: LengthAndTimestamp
 
-    # Copies are written to a unique sibling .tmp file in the destination directory
-    # and renamed into place only after a successful write. No .filetransfer-staging
-    # directory is created.
+    # FileTransfer validates a unique sibling .tmp file before committing it with an atomic rename.
 
     # File readiness detection before copy.
     # StableSize is the recommended default for scanners, SMB shares, and batch output folders.
     # RenameOnly assumes the producer writes a temporary file and renames it only after completion.
-    # DoneFile waits for '<source file>.done' unless doneFileSuffix is changed.
+    # DoneFile requires a marker with the configured suffix and a stable source file.
     readySignal:
       mode: StableSize
       stableChecks: 3
       intervalMs: 1000
       timeoutMs: 300000
-      requireReadable: true
       doneFileSuffix: .done
 
-    # Runtime resource controls.
-    # copyBufferSize and hashBufferSize are intentionally separate from watcherInternalBufferSize.
-    # watcherInternalBufferSize: network shares (UNC / mapped drives) are capped at 65536 by SMB,
-    # larger values are clamped automatically. Local folders may use larger values (e.g. 262144).
-    # A buffer overflow only drops notifications; the watcher keeps running and a catch-up
-    # reconciliation pass is started immediately to transfer anything that was missed.
+    # Transfer worker count and copy buffer size in bytes.
     maxParallelTransfers: 4
     copyBufferSize: 262144
-    hashBufferSize: 262144
-    watcherInternalBufferSize: 65536
 
-    # Retry and operation timeout controls.
+    # Guarded filesystem operations use per-operation timeouts and a per-endpoint
+    # limit that includes operations still running after their caller times out.
+    ioTimeoutMs: 15000
+    copyStallTimeoutMs: 30000
+    maxAbandonedPerEndpoint: 4
+    reconcileHardTimeoutMs: 120000
+    # tmpMaxAgeMs: 0 uses max(10min, 2 * copyStallTimeoutMs).
+    tmpMaxAgeMs: 0
+    coalesceMs: 500
+    maxAttemptsPerPath: 20
+    # Auto uses polling for detected network sources. On enables the watcher. Off uses polling.
+    watcher: auto
+
+    # Transfer retries are queued with exponential backoff.
     initialRetryDelayMs: 200
     maxRetryDelayMs: 3000
-    operationTimeoutMs: 300000
 
     # Reconciliation scans source files and fixes missed events, missing targets, and stale targets.
     # For FirstAvailable, any current target is enough.
     # For AllHealthyTargets, every configured target must have a current file.
-    reconciliationIntervalMs: 60000
+    # When reconciliationIntervalMs is omitted, the interval is 15s in polling-only mode
+    # and 60s when the watcher is enabled. Set the value in milliseconds to override the default.
     maxReconciliationFilesPerRun: 10000
     maxReconciliationDurationMs: 30000
 
@@ -108,16 +109,9 @@ rules:
       changed: true
       deleted: false
 
-    # When true, external source deletes move matched target files into .trash.
+    # When true, watched source deletes move matching target files into .trash.
     # When false, delete events only clear runtime state and keep existing target files in place.
     backupDeletedTargetsToTrash: false
-
-    # Optional FileSystemWatcher notify filters.
-    # If omitted, FileName + DirectoryName + LastWrite are used.
-    notifyFilters:
-      - FileName
-      - DirectoryName
-      - LastWrite
 
     # Path rules are evaluated in order.
     # Use ignore: true to exclude matching files.

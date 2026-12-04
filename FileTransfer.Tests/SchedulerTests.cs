@@ -167,6 +167,7 @@ public class SchedulerTests
             FileExtensions = Array.Empty<string>(),
             IncludeSubdirectories = true,
             ReconciliationIntervalMs = 1,
+            SkipInitialScan = false,
             WatchEvents = new WatchEventOptions { Created = true, Changed = true, Deleted = false }
         };
         var ct = TestContext.Current.CancellationToken;

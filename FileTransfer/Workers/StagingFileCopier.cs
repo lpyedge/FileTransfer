@@ -3,7 +3,7 @@ internal sealed class SourceChangedException : IOException
     public SourceChangedException(string message) : base(message) { }
 }
 
-internal readonly record struct StagedCopyResult(SourceFileStamp SourceStamp, string? ContentHash);
+internal readonly record struct StagedCopyResult(SourceFileStamp SourceStamp);
 
 internal interface IStagingFileCopier
 {
@@ -19,11 +19,22 @@ internal sealed class StagingFileCopier : IStagingFileCopier
 {
     private readonly ILogger? _logger;
     private readonly Func<Task>? _afterSourceOpened;
+    private readonly IRemoteFs _fs;
+    private readonly IoGuard? _ioGuard;
+    private readonly ActiveTmpRegistry? _tmpRegistry;
 
-    public StagingFileCopier(ILogger? logger = null, Func<Task>? afterSourceOpened = null)
+    public StagingFileCopier(
+        ILogger? logger = null,
+        Func<Task>? afterSourceOpened = null,
+        IRemoteFs? fs = null,
+        IoGuard? ioGuard = null,
+        ActiveTmpRegistry? tmpRegistry = null)
     {
         _logger = logger;
         _afterSourceOpened = afterSourceOpened;
+        _fs = fs ?? PhysicalFs.Instance;
+        _ioGuard = ioGuard;
+        _tmpRegistry = tmpRegistry;
     }
 
     public async Task<StagedCopyResult> CopyAsync(
@@ -33,12 +44,29 @@ internal sealed class StagingFileCopier : IStagingFileCopier
         SyncOptions settings,
         CancellationToken cancellationToken)
     {
+        var sourceEndpoint = string.IsNullOrWhiteSpace(settings.SourceRoot) ? sourcePath : settings.SourceRoot;
+        var targetEndpoint = PathHelper.GetContainingRoot(stagingPath, settings.TargetRoots)
+            ?? Path.GetDirectoryName(stagingPath)
+            ?? stagingPath;
+        var bufferSize = Math.Max(4096, settings.CopyBufferSize);
+        var stallTimeoutMs = Math.Max(100, settings.CopyStallTimeoutMs);
+
+        Stream? source = null;
+        Stream? destination = null;
+        byte[]? buffer = null;
+        var registered = false;
+        var abandoned = false;
+
         try
         {
-            await using var source = new FileStream(sourcePath, FileMode.Open, FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete, settings.CopyBufferSize,
-                FileOptions.Asynchronous | FileOptions.SequentialScan);
-            if (source.Length != expectedStamp.Length)
+            source = await RunAsync(
+                sourceEndpoint, () => Task.FromResult(_fs.OpenRead(sourcePath, bufferSize)),
+                settings.IoTimeoutMs, trackHealth: false, lateResult: s => source = s).ConfigureAwait(false);
+
+            var length = await RunAsync(
+                sourceEndpoint, () => Task.FromResult(source.Length),
+                settings.IoTimeoutMs, trackHealth: false).ConfigureAwait(false);
+            if (length != expectedStamp.Length)
             {
                 throw new SourceChangedException("Source length changed before copying started.");
             }
@@ -48,94 +76,206 @@ internal sealed class StagingFileCopier : IStagingFileCopier
                 await _afterSourceOpened().ConfigureAwait(false);
             }
 
-            await using var destination = new FileStream(stagingPath, FileMode.CreateNew, FileAccess.Write,
-                FileShare.Read, settings.CopyBufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
-            using var hasher = settings.ComparisonMode == ComparisonMode.Hash
-                ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256)
-                : null;
-            var buffer = ArrayPool<byte>.Shared.Rent(settings.CopyBufferSize);
-            try
-            {
-                var remaining = expectedStamp.Length;
-                while (remaining > 0)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var read = await source.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)), cancellationToken).ConfigureAwait(false);
-                    if (read == 0)
-                    {
-                        throw new SourceChangedException("Source was truncated or replaced during copy.");
-                    }
+            _tmpRegistry?.Register(stagingPath, targetEndpoint);
+            registered = true;
+            destination = await RunAsync(
+                targetEndpoint, () => Task.FromResult(_fs.CreateNew(stagingPath, bufferSize)),
+                settings.IoTimeoutMs, trackHealth: true, lateResult: s => destination = s).ConfigureAwait(false);
 
-                    hasher?.AppendData(buffer, 0, read);
-                    await destination.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
-                    remaining -= read;
+            buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
+            var remaining = expectedStamp.Length;
+            while (remaining > 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var toRead = (int)Math.Min(buffer.Length, remaining);
+                var read = await RunAsync(
+                    sourceEndpoint, () => source.ReadAsync(buffer, 0, toRead, cancellationToken),
+                    stallTimeoutMs, trackHealth: false).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    throw new SourceChangedException("Source was truncated or replaced during copy.");
                 }
 
-                await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
+                await RunAsync(targetEndpoint, async () =>
+                {
+                    await destination.WriteAsync(buffer, 0, read, cancellationToken).ConfigureAwait(false);
+                    return true;
+                }, stallTimeoutMs, trackHealth: true).ConfigureAwait(false);
+                remaining -= read;
             }
-            finally
+
+            await RunAsync(targetEndpoint, async () =>
             {
-                ArrayPool<byte>.Shared.Return(buffer);
-            }
+                await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
+                await destination.DisposeAsync().ConfigureAwait(false);
+                destination = null;
+                return true;
+            }, stallTimeoutMs, trackHealth: true).ConfigureAwait(false);
+            await RunAsync(sourceEndpoint, async () =>
+            {
+                await source.DisposeAsync().ConfigureAwait(false);
+                source = null;
+                return true;
+            }, stallTimeoutMs, trackHealth: false).ConfigureAwait(false);
 
-            await destination.DisposeAsync().ConfigureAwait(false);
-
-            var hash = hasher is null ? null : Convert.ToHexString(hasher.GetHashAndReset());
-            if (new FileInfo(stagingPath).Length != expectedStamp.Length)
+            var stagedStamp = await RunAsync(targetEndpoint, () => Task.FromResult(_fs.Stat(stagingPath)),
+                settings.IoTimeoutMs, trackHealth: true).ConfigureAwait(false);
+            if (stagedStamp is null || stagedStamp.Value.Length != expectedStamp.Length)
             {
                 throw new IOException("Staging length verification failed.");
             }
 
-            File.SetLastWriteTimeUtc(stagingPath, expectedStamp.LastWriteUtc);
-            if (hash is not null)
+            await RunAsync(targetEndpoint, () =>
             {
-                var verified = await ComputeHashAsync(stagingPath, settings.HashBufferSize, cancellationToken).ConfigureAwait(false);
-                if (!string.Equals(hash, verified, StringComparison.OrdinalIgnoreCase))
-                {
-                    throw new IOException("Staging hash verification failed.");
-                }
-            }
-
-            return new StagedCopyResult(expectedStamp, hash);
+                _fs.SetLastWriteTimeUtc(stagingPath, expectedStamp.LastWriteUtc);
+                return Task.FromResult(true);
+            }, settings.IoTimeoutMs, trackHealth: true).ConfigureAwait(false);
+            ReturnBuffer();
+            return new StagedCopyResult(expectedStamp);
         }
         catch
         {
-            TryDelete(stagingPath);
+            if (!abandoned)
+            {
+                if (_ioGuard is null)
+                {
+                    CloseStreams();
+                }
+                else if (source is not null || destination is not null)
+                {
+                    // Stream disposal can flush SMB buffers and block just like a write.
+                    try
+                    {
+                        await _ioGuard.RunStreamAsync(
+                            destination is not null ? targetEndpoint : sourceEndpoint,
+                            () => { CloseStreams(); return Task.FromResult(true); },
+                            settings.IoTimeoutMs, CancellationToken.None, trackHealth: false,
+                            () => abandoned = true, _ => FinishAbandoned()).ConfigureAwait(false);
+                    }
+                    catch (IOException)
+                    {
+                        if (!abandoned)
+                        {
+                            if (registered)
+                            {
+                                _tmpRegistry?.MarkPendingDelete(stagingPath, targetEndpoint);
+                            }
+                            ReturnBuffer();
+                            throw;
+                        }
+                    }
+                }
+
+                if (!abandoned)
+                {
+                    ReturnBuffer();
+                    if (registered)
+                    {
+                        await TryDeleteAsync(stagingPath, targetEndpoint, settings).ConfigureAwait(false);
+                    }
+                }
+            }
+
             throw;
         }
-    }
 
-    private static async Task<string> ComputeHashAsync(string path, int bufferSize, CancellationToken ct)
-    {
-        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
-            bufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
-        try
+        Task<T> RunAsync<T>(string endpoint, Func<Task<T>> operation, int timeoutMs, bool trackHealth, Action<T>? lateResult = null) =>
+            _ioGuard is null
+                ? operation()
+                : _ioGuard.RunStreamAsync(endpoint, operation, timeoutMs, cancellationToken, trackHealth,
+                    () => abandoned = true,
+                    finished =>
+                    {
+                        if (finished.IsCompletedSuccessfully)
+                        {
+                            lateResult?.Invoke(finished.Result);
+                        }
+
+                        FinishAbandoned();
+                    });
+
+        void CloseStreams()
         {
-            int read;
-            while ((read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false)) != 0)
+            SafeDispose(destination);
+            SafeDispose(source);
+            destination = null;
+            source = null;
+        }
+
+        void ReturnBuffer()
+        {
+            if (buffer is not null)
             {
-                hash.AppendData(buffer, 0, read);
+                ArrayPool<byte>.Shared.Return(buffer);
+                buffer = null;
             }
         }
-        finally { ArrayPool<byte>.Shared.Return(buffer); }
 
-        return Convert.ToHexString(hash.GetHashAndReset());
+        void FinishAbandoned()
+        {
+            ReturnBuffer();
+            CloseStreams();
+            if (registered)
+            {
+                TryDeleteSync(stagingPath, targetEndpoint);
+            }
+        }
     }
 
-    private void TryDelete(string path)
+    private async Task TryDeleteAsync(string path, string targetEndpoint, SyncOptions settings)
     {
         try
         {
-            if (File.Exists(path))
+            if (_ioGuard is not null)
             {
-                File.Delete(path);
+                await _ioGuard.RunAsync(
+                    targetEndpoint,
+                    () => _fs.Delete(path),
+                    Math.Min(settings.IoTimeoutMs, 5000),
+                    CancellationToken.None,
+                    trackHealth: false).ConfigureAwait(false);
             }
+            else
+            {
+                _fs.Delete(path);
+            }
+
+            _tmpRegistry?.Unregister(path);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            _tmpRegistry?.MarkPendingDelete(path, targetEndpoint);
             _logger?.LogWarning(ex, "Could not delete staging file: {StagingPath}", path);
+        }
+    }
+
+    private void TryDeleteSync(string path, string targetEndpoint)
+    {
+        try
+        {
+            _fs.Delete(path);
+            _tmpRegistry?.Unregister(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _tmpRegistry?.MarkPendingDelete(path, targetEndpoint);
+            _logger?.LogWarning(ex, "Could not delete abandoned staging file: {StagingPath}", path);
+        }
+    }
+
+    private static void SafeDispose(Stream? stream)
+    {
+        if (stream is null)
+        {
+            return;
+        }
+
+        try
+        {
+            stream.Dispose();
+        }
+        catch
+        {
         }
     }
 }

@@ -2,33 +2,6 @@ namespace FileTransfer.Tests;
 
 public class ReleaseReadinessTests
 {
-    //[Fact]
-    //public void PublicRepository_DoesNotContainIgnoredLocalOrInternalDeploymentFiles()
-    //{
-    //    var root = FindRepositoryRoot();
-    //    var forbiddenPatterns = new[]
-    //    {
-    //        "*.user",
-    //        "*.bat",
-    //        "appsettings.*.local.yaml",
-    //        "*.pubxml",
-    //        "*.pubxml.user"
-    //    };
-
-    //    foreach (var pattern in forbiddenPatterns)
-    //    {
-    //        var matches = Directory
-    //            .EnumerateFiles(root, pattern, SearchOption.AllDirectories)
-    //            .Where(file => !file.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
-    //            .Where(file => !file.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
-    //            .ToArray();
-
-    //        Assert.Empty(matches);
-    //    }
-
-    //    Assert.False(Directory.Exists(Path.Combine(root, "FileTransfer", "Properties", "PublishProfiles")));
-    //}
-
     [Fact]
     public void GitIgnore_DoesNotHidePublicYamlExamples()
     {

@@ -159,17 +159,17 @@ public class SyncOptionsTests
         Assert.Equal(ComparisonMode.Hash, settings.ComparisonMode);
         Assert.Equal(8192, settings.BufferSize);
         Assert.Equal(8192, settings.CopyBufferSize);
-        Assert.Equal(4096, settings.HashBufferSize);
-        Assert.Equal(32768, settings.WatcherInternalBufferSize);
+        Assert.Equal(262144, settings.HashBufferSize);
+        Assert.Equal(65536, settings.WatcherInternalBufferSize);
         Assert.Equal(ReadySignalMode.StableSize, settings.ReadySignal.Mode);
         Assert.Equal(4, settings.ReadySignal.StableChecks);
         Assert.Equal(1500, settings.ReconciliationIntervalMs);
         Assert.Equal(8, settings.MaxParallelTransfers);
         Assert.Equal(75, settings.InitialRetryDelayMs);
         Assert.Equal(900, settings.MaxRetryDelayMs);
-        Assert.Equal(12000, settings.OperationTimeoutMs);
+        Assert.Equal(300000, settings.OperationTimeoutMs);
         Assert.True(settings.BackupDeletedTargetsToTrash);
-        Assert.Equal(new[] { "FileName", "LastWrite" }, settings.NotifyFilters);
+        Assert.Null(settings.NotifyFilters);
     }
 
     [Fact]

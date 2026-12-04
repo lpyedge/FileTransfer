@@ -82,18 +82,38 @@ internal sealed class ResolvedTargetPathCache : IDisposable
         _store.ClearRule(_runtimeId);
     }
 
-    public bool TryResolve(string sourcePath, string targetRoot, PathMapper mapper, out string targetPath)
+    public bool TryResolve(string sourcePath, string targetRoot, PathMapper mapper, out string targetPath) =>
+        TryResolve(sourcePath, targetRoot, mapper, mapper.HasDynamicTemplates ? GetSourceCreationUtc(sourcePath) : null, out targetPath);
+
+    public bool TryResolve(string sourcePath, string targetRoot, PathMapper mapper, DateTime? sourceCreationUtc, out string targetPath)
     {
         targetPath = string.Empty;
         var resolution = mapper.ResolveTargetPathForRoot(sourcePath, targetRoot);
         if (resolution.Ignored)
         {
-            Remove(sourcePath, targetRoot);
+            if (mapper.HasDynamicTemplates)
+            {
+                Remove(sourcePath, targetRoot);
+            }
+
             return false;
         }
 
+        // Static templates are pure functions of (sourcePath, targetRoot): bypass cache and avoid per-file stat I/O.
+        if (!mapper.HasDynamicTemplates)
+        {
+            if (!PathHelper.IsStrictChildPath(targetRoot, resolution.TargetPath))
+            {
+                return false;
+            }
+
+            targetPath = resolution.TargetPath;
+            return true;
+        }
+
         var key = BuildKey(sourcePath, targetRoot);
-        var hasCurrentCreationUtc = TryGetSourceCreationUtc(sourcePath, out var currentCreationUtc);
+        var hasCurrentCreationUtc = sourceCreationUtc.HasValue;
+        var currentCreationUtc = sourceCreationUtc.GetValueOrDefault();
 
         if (_entries.TryGetValue(key, out var existing) && !PathHelper.IsStrictChildPath(targetRoot, existing.Path))
         {
@@ -122,6 +142,7 @@ internal sealed class ResolvedTargetPathCache : IDisposable
             Remove(sourcePath, targetRoot);
             return false;
         }
+
         _entries[key] = updated;
         PersistIfNeeded(mapper, sourcePath, targetRoot, updated);
         TrimIfNeeded();
@@ -290,24 +311,10 @@ internal sealed class ResolvedTargetPathCache : IDisposable
 
     private static string NormalizeNamespaceId(string runtimeId) => string.IsNullOrWhiteSpace(runtimeId) ? SyncOptions.DefaultRuleId : runtimeId.Trim();
 
-    private static bool TryGetSourceCreationUtc(string sourcePath, out DateTime creationUtc)
+    internal static DateTime? GetSourceCreationUtc(string sourcePath)
     {
-        creationUtc = DateTime.MinValue;
-
-        try
-        {
-            if (!File.Exists(sourcePath))
-            {
-                return false;
-            }
-
-            creationUtc = new FileInfo(sourcePath).CreationTimeUtc;
-            return true;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return false;
-        }
+        var info = new FileInfo(sourcePath);
+        return info.Exists ? info.CreationTimeUtc : null;
     }
 
     private readonly record struct Entry(string Path, DateTime SourceCreationUtc, DateTime LastAccessUtc)

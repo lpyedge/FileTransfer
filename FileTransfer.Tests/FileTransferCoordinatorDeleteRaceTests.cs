@@ -224,7 +224,8 @@ public class FileTransferCoordinatorDeleteRaceTests
         public CoordinatorFixture(
             TempRoot temp,
             Action<SyncOptions>? configure,
-            IStagingFileCopier? stagingFileCopier = null)
+            IStagingFileCopier? stagingFileCopier = null,
+            IRemoteFs? remoteFs = null)
         {
             var candidate = new SyncOptions
             {
@@ -235,6 +236,7 @@ public class FileTransferCoordinatorDeleteRaceTests
                 FileExtensions = [".txt"],
                 IncludeSubdirectories = true,
                 OverwriteExisting = true,
+                SkipInitialScan = false,
                 WatchEvents = new WatchEventOptions
                 {
                     Created = true,
@@ -286,7 +288,8 @@ public class FileTransferCoordinatorDeleteRaceTests
                 _meter.CreateCounter<long>("deleted"),
                 resolvedStore,
                 _skipStore,
-                stagingFileCopier);
+                stagingFileCopier,
+                remoteFs);
         }
 
         public SyncOptions Settings { get; }

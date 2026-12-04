@@ -36,25 +36,23 @@ internal sealed class InitialScanSkipStateStore : IDisposable
         return _entries.ContainsKey(BuildKey(runtimeId, sourcePath));
     }
 
-    public int SeedFromSourceRoot(SyncOptions settings)
+    public int SeedFromSourceRoot(SyncOptions settings, IRemoteFs? fs = null, CancellationToken ct = default, DateTime? startupUtc = null)
     {
-        if (settings.SourceRoot.Length == 0 || !Directory.Exists(settings.SourceRoot))
+        var remoteFs = fs ?? PhysicalFs.Instance;
+        if (settings.SourceRoot.Length == 0 || !remoteFs.DirectoryExists(settings.SourceRoot))
         {
             return 0;
         }
 
         var seeded = 0;
-        var options = new EnumerationOptions
+        foreach (var entry in remoteFs.List(settings.SourceRoot, settings.IncludeSubdirectories))
         {
-            RecurseSubdirectories = settings.IncludeSubdirectories,
-            IgnoreInaccessible = true,
-            ReturnSpecialDirectories = false,
-            AttributesToSkip = FileAttributes.ReparsePoint
-        };
+            if (ct.IsCancellationRequested)
+            {
+                break;
+            }
 
-        foreach (var file in Directory.EnumerateFiles(settings.SourceRoot, "*", options))
-        {
-            if (MarkSkipped(settings.RuntimeId, file))
+            if ((startupUtc is null || entry.LastWriteUtc < startupUtc) && MarkSkipped(settings.RuntimeId, entry.Path))
             {
                 seeded++;
             }

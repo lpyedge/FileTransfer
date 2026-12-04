@@ -1094,6 +1094,8 @@ public class MainServiceTests
             TargetRoots = new string[] { temp.CreateDir("target") },
             IncludeSubdirectories = true,
             OverwriteExisting = true,
+            SkipInitialScan = false,
+            CoalesceMs = 50,
             FileExtensions = new[] { ".txt", ".tif" },
             FileNamePrefix = "M_",
             PathRules = new List<PathRule>
@@ -1180,6 +1182,8 @@ public class MainServiceTests
             TargetRoots = new[] { temp.CreateDir("placeholder-target") },
             IncludeSubdirectories = true,
             OverwriteExisting = true,
+            SkipInitialScan = false,
+            CoalesceMs = 50,
             FileExtensions = new[] { ".txt" },
             FileNamePrefix = "M_",
             PathRules = new List<PathRule>
@@ -1210,6 +1214,8 @@ public class MainServiceTests
             TargetRoots = new[] { temp.CreateDir("legacy-target") },
             IncludeSubdirectories = true,
             OverwriteExisting = true,
+            SkipInitialScan = false,
+            CoalesceMs = 50,
             FileExtensions = new[] { ".txt" },
             FileNamePrefix = "M_",
             PathRules = new List<PathRule>

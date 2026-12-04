@@ -11,22 +11,31 @@ internal sealed class ReconciliationManager : IDisposable
     private readonly ILogger _logger;
     private readonly Func<SyncOptions> _getSyncOptions;
     private readonly TryResolveTargetPathDelegate _tryResolveTargetPath;
-    private readonly Action<string, SourceFileStamp, string, CancellationToken> _observeSourceVersion;
+    private readonly Func<string, string, CancellationToken, Task<string?>>? _resolveTargetPathAsync;
     private readonly Action<string, string, CancellationToken> _requestCopy;
-    private readonly TargetHealthRegistry _healthRegistry;
     private readonly InitialScanSkipStateStore _initialScanSkipStateStore;
     private readonly Action _onRunCompleted;
+    private readonly IRemoteFs _fs;
+    private readonly IoGuard _ioGuard;
+    private readonly ActiveTmpRegistry _tmpRegistry;
 
     private System.Threading.Timer? _timer;
     private System.Threading.Timer? _followUpTimer;
     private CancellationToken _stopToken;
-    private int _running;
+    private readonly object _runSync = new();
+    private CancellationTokenSource? _currentPass;
+    private Timer? _watchdog;
     private int _followUpScheduled;
     private int _disposed;
     private bool _skipNextRun;
+    private Task? _initialScan;
 
-    // Resume point so that a run stopped by maxFiles/maxDuration continues where it left off
-    // instead of rescanning the same leading files forever.
+    // The watchdog uses monotonic timestamps. Pass epochs prevent superseded scans from queuing work.
+    private long _passEpoch;
+    private long _heartbeat;
+    private long _runStarted;
+
+    // A scan that reaches its file or duration limit resumes from this cursor on the next pass.
     private string? _resumeAfterPath;
     private string? _cursorSourceRoot;
 
@@ -43,20 +52,25 @@ internal sealed class ReconciliationManager : IDisposable
         ILogger logger,
         Func<SyncOptions> getSyncOptions,
         TryResolveTargetPathDelegate tryResolveTargetPath,
-        Action<string, SourceFileStamp, string, CancellationToken> observeSourceVersion,
         Action<string, string, CancellationToken> requestCopy,
         TargetHealthRegistry healthRegistry,
         InitialScanSkipStateStore initialScanSkipStateStore,
-        Action onRunCompleted)
+        Action onRunCompleted,
+        IRemoteFs? remoteFs = null,
+        IoGuard? ioGuard = null,
+        ActiveTmpRegistry? tmpRegistry = null,
+        Func<string, string, CancellationToken, Task<string?>>? resolveTargetPathAsync = null)
     {
         _logger = logger;
         _getSyncOptions = getSyncOptions;
         _tryResolveTargetPath = tryResolveTargetPath;
-        _observeSourceVersion = observeSourceVersion;
+        _resolveTargetPathAsync = resolveTargetPathAsync;
         _requestCopy = requestCopy;
-        _healthRegistry = healthRegistry;
         _initialScanSkipStateStore = initialScanSkipStateStore;
         _onRunCompleted = onRunCompleted;
+        _fs = remoteFs ?? PhysicalFs.Instance;
+        _ioGuard = ioGuard ?? new IoGuard(healthRegistry, getSyncOptions, logger);
+        _tmpRegistry = tmpRegistry ?? new ActiveTmpRegistry();
     }
 
     public ReconciliationManager(
@@ -66,19 +80,20 @@ internal sealed class ReconciliationManager : IDisposable
         Action<string, string, CancellationToken> queueCopy,
         TargetHealthRegistry healthRegistry,
         Action onRunCompleted)
-        : this(logger, getSyncOptions, tryResolveTargetPath, (_, _, _, _) => { }, queueCopy, healthRegistry, new InitialScanSkipStateStore(logger), onRunCompleted)
+        : this(logger, getSyncOptions, tryResolveTargetPath, queueCopy, healthRegistry, new InitialScanSkipStateStore(logger), onRunCompleted)
     {
     }
 
-    public void Configure(SyncOptions settings, CancellationToken stopToken)
+    public void Configure(SyncOptions settings, CancellationToken stopToken, bool pollingOnlyNetworkSource = false, Task? initialScan = null)
     {
         _stopToken = stopToken;
+        _initialScan = initialScan;
         var isFirstConfigure = _timer is null;
         _timer?.Dispose();
 
         if (isFirstConfigure)
         {
-            _skipNextRun = settings.SkipInitialScan;
+            _skipNextRun = settings.SkipInitialScan && initialScan is null;
         }
 
         if (!PathKeyComparer.Comparer.Equals(_cursorSourceRoot ?? string.Empty, settings.SourceRoot ?? string.Empty))
@@ -93,8 +108,15 @@ internal sealed class ReconciliationManager : IDisposable
             Trigger();
         }, null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
 
-        var interval = TimeSpan.FromMilliseconds(Math.Max(1000, settings.ReconciliationIntervalMs));
-        _timer = new System.Threading.Timer(_ => Trigger(), null, interval, interval);
+        var effectiveIntervalMs = pollingOnlyNetworkSource && !settings.ReconciliationIntervalExplicit
+            ? Math.Min(settings.ReconciliationIntervalMs, SyncOptions.NetworkPollingReconciliationIntervalMs)
+            : settings.ReconciliationIntervalMs;
+        var interval = TimeSpan.FromMilliseconds(Math.Max(1000, effectiveIntervalMs));
+        _timer = new System.Threading.Timer(_ => Trigger(), null, isFirstConfigure && initialScan is null ? TimeSpan.Zero : interval, interval);
+        if (isFirstConfigure && initialScan is not null)
+        {
+            _ = initialScan.ContinueWith(_ => Trigger(), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        }
     }
 
     /// <summary>
@@ -113,6 +135,13 @@ internal sealed class ReconciliationManager : IDisposable
         {
             _logger.LogWarning(LogText.Get("ReconciliationRequested"), _getSyncOptions().RuleId, reason, generation);
         }
+    }
+
+    internal void TriggerNow() => Trigger();
+
+    internal Task RunOnceForTestAsync(CancellationToken ct = default)
+    {
+        return RunAsync(Interlocked.Increment(ref _passEpoch), ct);
     }
 
     private bool CatchUpPending => Interlocked.Read(ref _lostEventsGeneration) > Interlocked.Read(ref _coveredGeneration);
@@ -136,78 +165,179 @@ internal sealed class ReconciliationManager : IDisposable
         }
     }
 
+    private void TouchHeartbeat(long epoch)
+    {
+        lock (_runSync)
+        {
+            if (IsCurrentEpoch(epoch))
+            {
+                _heartbeat = Environment.TickCount64;
+            }
+        }
+    }
+
+    private bool IsCurrentEpoch(long epoch) => Volatile.Read(ref _passEpoch) == epoch;
+
     private void Trigger()
     {
-        if (_stopToken.IsCancellationRequested || Volatile.Read(ref _disposed) != 0 || Interlocked.Exchange(ref _running, 1) == 1)
+        lock (_runSync)
         {
-            // A busy run re-checks CatchUpPending when it finishes, so no request is lost.
-            return;
-        }
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await RunAsync(_stopToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
+            if (_stopToken.IsCancellationRequested || _disposed != 0 || _currentPass is not null || _initialScan is { IsCompleted: false })
             {
                 return;
             }
-            catch (Exception ex)
+
+            var epoch = Interlocked.Increment(ref _passEpoch);
+            var pass = CancellationTokenSource.CreateLinkedTokenSource(_stopToken);
+            _currentPass = pass;
+            _runStarted = _heartbeat = Environment.TickCount64;
+            _watchdog ??= new Timer(_ => CheckWatchdog());
+            var settings = _getSyncOptions();
+            var checkInterval = Math.Clamp(Math.Min(settings.IoTimeoutMs, settings.ReconcileHardTimeoutMs) / 4, 25, 1000);
+            _watchdog.Change(checkInterval, checkInterval);
+
+            _ = Task.Run(async () =>
             {
-                _logger.LogError(ex, LogText.Get("ReconciliationFailed"));
-            }
-            finally
-            {
-                Interlocked.Exchange(ref _running, 0);
-                if (CatchUpPending && !_stopToken.IsCancellationRequested)
+                try
                 {
-                    ScheduleFollowUp(CatchUpContinuationDelay);
+                    await RunAsync(epoch, pass.Token).ConfigureAwait(false);
                 }
-            }
-        }, _stopToken);
+                catch (OperationCanceledException) when (pass.IsCancellationRequested)
+                {
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, LogText.Get("ReconciliationFailed"));
+                }
+                finally
+                {
+                    lock (_runSync)
+                    {
+                        if (IsCurrentEpoch(epoch))
+                        {
+                            _currentPass = null;
+                            _watchdog?.Change(Timeout.Infinite, Timeout.Infinite);
+                            if (CatchUpPending && !_stopToken.IsCancellationRequested)
+                            {
+                                ScheduleFollowUp(CatchUpContinuationDelay);
+                            }
+                        }
+
+                        pass.Dispose();
+                    }
+                }
+            });
+        }
     }
 
-    private Task RunAsync(CancellationToken ct)
+    private void CheckWatchdog()
     {
+        lock (_runSync)
+        {
+            if (_currentPass is not { } stalled || _disposed != 0 || _stopToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            var settings = _getSyncOptions();
+            var now = Environment.TickCount64;
+            if (now - _heartbeat < settings.IoTimeoutMs && now - _runStarted < settings.ReconcileHardTimeoutMs)
+            {
+                return;
+            }
+
+            _logger.LogWarning("Rule {RuleId}: reconciliation watchdog reset a stalled pass.", settings.RuleId);
+            Interlocked.Increment(ref _passEpoch);
+            _currentPass = null;
+            stalled.Cancel();
+            Trigger();
+        }
+    }
+
+    private async Task RunAsync(long epoch, CancellationToken ct)
+    {
+        TouchHeartbeat(epoch);
+
         if (_skipNextRun && !CatchUpPending)
         {
             _skipNextRun = false;
             _logger.LogInformation(LogText.Get("ReconciliationInitialSkipped"));
-            _onRunCompleted();
-            return Task.CompletedTask;
+            if (IsCurrentEpoch(epoch))
+            {
+                _onRunCompleted();
+            }
+
+            return;
         }
 
-        // Files recorded by the initial-scan skip state stay excluded inside the scan itself,
-        // so a catch-up run may safely replace the skipped initial run.
         _skipNextRun = false;
 
         var settings = _getSyncOptions();
-        if (ct.IsCancellationRequested)
+        if (ct.IsCancellationRequested || !IsCurrentEpoch(epoch))
         {
-            return Task.CompletedTask;
+            return;
         }
 
-        if ((settings.WatchEvents.Created || settings.WatchEvents.Changed) && Directory.Exists(settings.SourceRoot))
+        var sourceExists = false;
+        if (settings.WatchEvents.Created || settings.WatchEvents.Changed)
         {
-            ReconcileMissingCopies(settings, ct);
+            try
+            {
+                sourceExists = await _ioGuard.RunAsync(
+                    settings.SourceRoot,
+                    () => _fs.DirectoryExists(settings.SourceRoot),
+                    settings.IoTimeoutMs,
+                    ct,
+                    trackHealth: false).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogWarning(ex, LogText.Get("ReconciliationEnumerationFailed"), settings.SourceRoot);
+                sourceExists = false;
+            }
+        }
+
+        TouchHeartbeat(epoch);
+        if (!IsCurrentEpoch(epoch))
+        {
+            return;
+        }
+
+        var targetListings = new TargetDirectoryListingCache(_logger, _fs, _ioGuard, _tmpRegistry, settings, () => TouchHeartbeat(epoch));
+
+        if ((settings.WatchEvents.Created || settings.WatchEvents.Changed) && sourceExists)
+        {
+            await ReconcileMissingCopiesAsync(settings, epoch, targetListings, ct).ConfigureAwait(false);
         }
         else
         {
-            // Nothing to reconcile for this rule; treat pending catch-up requests as satisfied.
-            Interlocked.Exchange(ref _coveredGeneration, Interlocked.Read(ref _lostEventsGeneration));
+            if (IsCurrentEpoch(epoch))
+            {
+                Interlocked.Exchange(ref _coveredGeneration, Interlocked.Read(ref _lostEventsGeneration));
+            }
         }
 
-        _onRunCompleted();
-        return Task.CompletedTask;
+        if (IsCurrentEpoch(epoch) && !ct.IsCancellationRequested)
+        {
+            await targetListings.SweepUnlistedTargetRootsAsync(settings.TargetRoots, ct).ConfigureAwait(false);
+            await RetryPendingTmpDeletesAsync(settings, ct).ConfigureAwait(false);
+            if (IsCurrentEpoch(epoch) && !ct.IsCancellationRequested)
+            {
+                _onRunCompleted();
+            }
+        }
     }
 
-    private void ReconcileMissingCopies(SyncOptions settings, CancellationToken ct)
+    private async Task ReconcileMissingCopiesAsync(
+        SyncOptions settings,
+        long epoch,
+        TargetDirectoryListingCache targetListings,
+        CancellationToken ct)
     {
         var extensions = FileProcessingRules.NormalizeFileExtensions(settings.FileExtensions);
         var scanned = 0;
-        var deadline = DateTime.UtcNow.AddMilliseconds(Math.Max(1000, settings.MaxReconciliationDurationMs));
+
+        var hardDeadline = DateTime.UtcNow.AddMilliseconds(Math.Max(1000, settings.ReconcileHardTimeoutMs));
         var maxFiles = Math.Max(1, settings.MaxReconciliationFilesPerRun);
 
         var resumeAfter = _resumeAfterPath;
@@ -224,32 +354,73 @@ internal sealed class ReconciliationManager : IDisposable
         string? lastFile = null;
         var enumerationCompleted = false;
         var startedAt = DateTime.UtcNow;
-        var targetListings = new TargetDirectoryListingCache(_logger);
 
-        foreach (var entry in EnumerateSourceFiles(settings, ct, () => enumerationCompleted = true))
+        IReadOnlyList<(string Path, long Length, DateTime LastWriteUtc)>? sourceEntries;
+        try
         {
-            var file = entry.Path;
-            if (ct.IsCancellationRequested)
+            sourceEntries = await _ioGuard.RunAsync(
+                settings.SourceRoot,
+                () =>
+                {
+                    var list = new List<(string Path, long Length, DateTime LastWriteUtc)>();
+                    var cursor = resumeAfter;
+                    foreach (var entry in _fs.List(settings.SourceRoot, settings.IncludeSubdirectories))
+                    {
+                        TouchHeartbeat(epoch);
+                        if (!IsCurrentEpoch(epoch) || ct.IsCancellationRequested)
+                        {
+                            return (IReadOnlyList<(string Path, long Length, DateTime LastWriteUtc)>)list;
+                        }
+
+                        if (cursor is not null)
+                        {
+                            if (PathKeyComparer.Comparer.Equals(entry.Path, cursor))
+                            {
+                                cursor = null;
+                            }
+
+                            continue;
+                        }
+
+                        list.Add(entry);
+                        if (list.Count > maxFiles)
+                        {
+                            break;
+                        }
+                    }
+
+                    enumerationCompleted = cursor is null;
+                    return (IReadOnlyList<(string Path, long Length, DateTime LastWriteUtc)>)list;
+                },
+                Math.Max(settings.IoTimeoutMs, settings.ReconcileHardTimeoutMs),
+                ct,
+                trackHealth: false).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogWarning(ex, LogText.Get("ReconciliationEnumerationFailed"), settings.SourceRoot);
+            return;
+        }
+
+        if (!IsCurrentEpoch(epoch) || ct.IsCancellationRequested)
+        {
+            return;
+        }
+
+        var deadline = startedAt.AddMilliseconds(Math.Max(1000, settings.MaxReconciliationDurationMs));
+        foreach (var entry in sourceEntries)
+        {
+            TouchHeartbeat(epoch);
+            if (ct.IsCancellationRequested || !IsCurrentEpoch(epoch) || DateTime.UtcNow >= hardDeadline)
             {
                 return;
             }
 
-            if (resumeAfter is not null)
-            {
-                // Fast-forward past files already handled in this pass (names only, no IO).
-                if (PathKeyComparer.Comparer.Equals(file, resumeAfter))
-                {
-                    resumeAfter = null;
-                }
-
-                continue;
-            }
-
+            var file = entry.Path;
             var hitFileLimit = scanned >= maxFiles;
-            if (hitFileLimit || DateTime.UtcNow >= deadline)
+            if (hitFileLimit || (scanned > 0 && DateTime.UtcNow >= deadline))
             {
                 _resumeAfterPath = lastFile ?? _resumeAfterPath;
-                // Not an error: the pass is split into batches and continues from this point.
                 _logger.LogDebug(
                     LogText.Get("ReconciliationResourceLimit"),
                     settings.RuleId,
@@ -269,26 +440,27 @@ internal sealed class ReconciliationManager : IDisposable
                 continue;
             }
 
-            if (!FileProcessingRules.ShouldProcess(file, extensions, _logger))
+            if (!FileProcessingRules.ShouldProcessNameOnly(file, extensions, _logger))
             {
                 continue;
             }
 
-            // Length/timestamp come from the directory listing itself: no extra round trip per file.
             var stamp = new SourceFileStamp(entry.Length, entry.LastWriteUtc);
-            _observeSourceVersion(file, stamp, "Reconcile", ct);
-
-            if (ShouldQueueMissingCopy(settings, file, stamp, targetListings, ct))
+            if (await ShouldQueueMissingCopyAsync(settings, file, stamp, targetListings, ct).ConfigureAwait(false))
             {
+                if (!IsCurrentEpoch(epoch))
+                {
+                    return;
+                }
+
                 _logger.LogInformation(LogText.Get("ReconciliationMismatchFound"), settings.RuleId, file);
-                _requestCopy(file, "Reconcile", ct);
+                _requestCopy(file, "Reconcile", _stopToken);
             }
         }
 
-        if (!enumerationCompleted || ct.IsCancellationRequested)
+        if (!enumerationCompleted || ct.IsCancellationRequested || !IsCurrentEpoch(epoch))
         {
-            // Enumeration failed or was cancelled; keep the cursor and retry later.
-            if (lastFile is not null)
+            if (IsCurrentEpoch(epoch))
             {
                 _resumeAfterPath = lastFile;
             }
@@ -297,12 +469,6 @@ internal sealed class ReconciliationManager : IDisposable
         }
 
         _resumeAfterPath = null;
-        if (resumeAfter is not null)
-        {
-            // The resume file disappeared; the next run starts a fresh pass from the beginning.
-            return;
-        }
-
         if (_passBatches > 1)
         {
             _logger.LogInformation(
@@ -321,7 +487,7 @@ internal sealed class ReconciliationManager : IDisposable
         }
     }
 
-    private bool ShouldQueueMissingCopy(
+    private async Task<bool> ShouldQueueMissingCopyAsync(
         SyncOptions settings,
         string file,
         SourceFileStamp source,
@@ -339,17 +505,34 @@ internal sealed class ReconciliationManager : IDisposable
                 return false;
             }
 
-            if (!_tryResolveTargetPath(file, targetRoot, out var candidate))
+            if (!_ioGuard.IsEndpointAvailable(targetRoot, DateTimeOffset.UtcNow))
+            {
+                continue;
+            }
+
+            string? candidate;
+            try
+            {
+                candidate = _resolveTargetPathAsync is null
+                    ? _tryResolveTargetPath(file, targetRoot, out var path) ? path : null
+                    : await _resolveTargetPathAsync(file, targetRoot, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogDebug(ex, "Could not resolve target path for {SourcePath}.", file);
+                return false;
+            }
+            if (candidate is null)
             {
                 continue;
             }
 
             hasResolvableTarget = true;
-            var canAttempt = _healthRegistry.CanAttempt(targetRoot, DateTimeOffset.UtcNow);
-            var current = IsTargetCurrent(file, source, candidate, settings, targetListings, ct);
+
+            var current = await IsTargetCurrentAsync(source, targetRoot, candidate, settings, targetListings, ct).ConfigureAwait(false);
             currentInAnyTarget |= current;
 
-            if (!current && canAttempt)
+            if (!current)
             {
                 missingOrStaleHealthyTarget = true;
             }
@@ -366,9 +549,9 @@ internal sealed class ReconciliationManager : IDisposable
             : missingOrStaleHealthyTarget;
     }
 
-    private bool IsTargetCurrent(
-        string sourcePath,
+    private async Task<bool> IsTargetCurrentAsync(
         SourceFileStamp source,
+        string targetRoot,
         string targetPath,
         SyncOptions settings,
         TargetDirectoryListingCache targetListings,
@@ -376,29 +559,22 @@ internal sealed class ReconciliationManager : IDisposable
     {
         try
         {
-            if (!targetListings.TryGetStamp(targetPath, out var exists, out var dest))
+            var lookup = await targetListings.TryGetStampAsync(targetRoot, targetPath, ct).ConfigureAwait(false);
+            bool exists;
+            SourceFileStamp dest;
+            if (lookup.FromListing)
             {
-                var destInfo = new FileInfo(targetPath);
-                exists = destInfo.Exists;
-                dest = exists ? new SourceFileStamp(destInfo.Length, destInfo.LastWriteTimeUtc) : default;
+                exists = lookup.Exists;
+                dest = lookup.Stamp;
+            }
+            else
+            {
+                var stat = await _ioGuard.RunAsync(targetRoot, () => _fs.Stat(targetPath), settings.IoTimeoutMs, ct, trackHealth: true).ConfigureAwait(false);
+                exists = stat is not null;
+                dest = stat is not null ? new SourceFileStamp(stat.Value.Length, stat.Value.LastWriteUtc) : default;
             }
 
-            if (!exists || dest.Length != source.Length || dest.LastWriteUtc < source.LastWriteUtc)
-            {
-                return false;
-            }
-
-            if (settings.ComparisonMode != ComparisonMode.Hash)
-            {
-                return true;
-            }
-
-            if (ct.IsCancellationRequested)
-            {
-                return false;
-            }
-
-            return string.Equals(ComputeHash(sourcePath), ComputeHash(targetPath), StringComparison.OrdinalIgnoreCase);
+            return exists && dest.Length == source.Length && dest.LastWriteUtc >= source.LastWriteUtc;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -407,146 +583,198 @@ internal sealed class ReconciliationManager : IDisposable
         }
     }
 
-    private static string ComputeHash(string path)
+    private async Task RetryPendingTmpDeletesAsync(SyncOptions settings, CancellationToken ct)
     {
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 262144, FileOptions.SequentialScan);
-        using var sha = SHA256.Create();
-        return Convert.ToHexString(sha.ComputeHash(stream)).ToLowerInvariant();
-    }
-
-    private readonly record struct SourceEntry(string Path, long Length, DateTime LastWriteUtc);
-
-    private static IEnumerable<SourceEntry> CreateSourceEnumerable(string root, bool recurse) =>
-        new System.IO.Enumeration.FileSystemEnumerable<SourceEntry>(
-            root,
-            static (ref System.IO.Enumeration.FileSystemEntry e) =>
-                new SourceEntry(e.ToFullPath(), e.Length, e.LastWriteTimeUtc.UtcDateTime),
-            new EnumerationOptions
-            {
-                RecurseSubdirectories = recurse,
-                IgnoreInaccessible = true,
-                ReturnSpecialDirectories = false,
-                AttributesToSkip = FileAttributes.ReparsePoint
-            })
+        var pending = _tmpRegistry.GetPendingDeletes();
+        if (pending.Count == 0)
         {
-            ShouldIncludePredicate = static (ref System.IO.Enumeration.FileSystemEntry e) => !e.IsDirectory
-        };
-
-    private IEnumerable<SourceEntry> EnumerateSourceFiles(SyncOptions settings, CancellationToken ct, Action onCompleted)
-    {
-        if (!Directory.Exists(settings.SourceRoot))
-        {
-            yield break;
+            return;
         }
 
-        IEnumerator<SourceEntry>? enumerator = null;
-        try
+        foreach (var (tmpPath, targetRoot) in pending)
         {
-            enumerator = CreateSourceEnumerable(settings.SourceRoot, settings.IncludeSubdirectories).GetEnumerator();
-            while (!ct.IsCancellationRequested)
+            if (ct.IsCancellationRequested)
             {
-                SourceEntry file;
-                try
-                {
-                    if (!enumerator.MoveNext())
-                    {
-                        onCompleted();
-                        yield break;
-                    }
+                return;
+            }
 
-                    file = enumerator.Current;
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    _logger.LogWarning(ex, LogText.Get("ReconciliationEnumerationFailed"), settings.SourceRoot);
-                    yield break;
-                }
-
-                yield return file;
+            try
+            {
+                await _ioGuard.RunAsync(targetRoot, () => _fs.Delete(tmpPath), settings.IoTimeoutMs, ct, trackHealth: false).ConfigureAwait(false);
+                _tmpRegistry.Unregister(tmpPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogDebug(ex, "Deferred staging file delete retry failed: {StagingPath}", tmpPath);
             }
         }
-        finally
-        {
-            enumerator?.Dispose();
-        }
     }
 
+    private readonly record struct ListingLookupResult(bool FromListing, bool Exists, SourceFileStamp Stamp);
+
     /// <summary>
-    /// Per-run cache of target directory listings. Checking N files in one target directory costs
-    /// one directory enumeration instead of N metadata round trips (significant on SMB shares).
-    /// Directories that are too large or fail to list fall back to per-file metadata reads.
+    /// Caches target directory listings for one pass and checks each listing for expired staging files.
     /// </summary>
     private sealed class TargetDirectoryListingCache
     {
         internal const int MaxEntriesPerDirectory = 200_000;
 
         private readonly ILogger _logger;
+        private readonly IRemoteFs _fs;
+        private readonly IoGuard _ioGuard;
+        private readonly ActiveTmpRegistry _tmpRegistry;
+        private readonly SyncOptions _settings;
+        private readonly Action _touchHeartbeat;
         private readonly Dictionary<string, Dictionary<string, SourceFileStamp>?> _directories = new(PathKeyComparer.Comparer);
 
-        public TargetDirectoryListingCache(ILogger logger)
+        public TargetDirectoryListingCache(
+            ILogger logger,
+            IRemoteFs fs,
+            IoGuard ioGuard,
+            ActiveTmpRegistry tmpRegistry,
+            SyncOptions settings,
+            Action touchHeartbeat)
         {
             _logger = logger;
+            _fs = fs;
+            _ioGuard = ioGuard;
+            _tmpRegistry = tmpRegistry;
+            _settings = settings;
+            _touchHeartbeat = touchHeartbeat;
         }
 
-        public bool TryGetStamp(string targetPath, out bool exists, out SourceFileStamp stamp)
+        public async Task<ListingLookupResult> TryGetStampAsync(string targetRoot, string targetPath, CancellationToken ct)
         {
-            exists = false;
-            stamp = default;
-
             var directory = Path.GetDirectoryName(targetPath);
             if (string.IsNullOrEmpty(directory))
             {
-                return false;
+                return new ListingLookupResult(false, false, default);
             }
 
             if (!_directories.TryGetValue(directory, out var listing))
             {
-                listing = Load(directory);
+                listing = await LoadAsync(targetRoot, directory, ct).ConfigureAwait(false);
                 _directories[directory] = listing;
             }
 
             if (listing is null)
             {
-                return false;
+                return new ListingLookupResult(false, false, default);
             }
 
-            exists = listing.TryGetValue(Path.GetFileName(targetPath), out stamp);
-            return true;
+            var exists = listing.TryGetValue(Path.GetFileName(targetPath), out var stamp);
+            return new ListingLookupResult(true, exists, stamp);
         }
 
-        private Dictionary<string, SourceFileStamp>? Load(string directory)
+        public async Task SweepUnlistedTargetRootsAsync(IReadOnlyList<string> targetRoots, CancellationToken ct)
         {
+            foreach (var root in targetRoots)
+            {
+                if (ct.IsCancellationRequested || _directories.ContainsKey(root))
+                {
+                    continue;
+                }
+
+                if (!_ioGuard.IsEndpointAvailable(root, DateTimeOffset.UtcNow))
+                {
+                    continue;
+                }
+
+                var listing = await LoadAsync(root, root, ct).ConfigureAwait(false);
+                _directories[root] = listing;
+            }
+        }
+
+        private async Task<Dictionary<string, SourceFileStamp>?> LoadAsync(string targetRoot, string directory, CancellationToken ct)
+        {
+            List<string>? staleTmps = null;
+            var cutoffUtc = DateTime.UtcNow.AddMilliseconds(-_settings.GetEffectiveTmpMaxAgeMs());
+
+            Dictionary<string, SourceFileStamp>? listing;
             try
             {
-                var listing = new Dictionary<string, SourceFileStamp>(PathKeyComparer.Comparer);
-                if (!Directory.Exists(directory))
-                {
-                    return listing;
-                }
-
-                foreach (var entry in CreateSourceEnumerable(directory, recurse: false))
-                {
-                    if (listing.Count >= MaxEntriesPerDirectory)
+                listing = await _ioGuard.RunAsync(
+                    targetRoot,
+                    () =>
                     {
-                        return null;
-                    }
+                        var map = new Dictionary<string, SourceFileStamp>(PathKeyComparer.Comparer);
+                        if (!_fs.DirectoryExists(directory))
+                        {
+                            return map;
+                        }
 
-                    listing[Path.GetFileName(entry.Path)] = new SourceFileStamp(entry.Length, entry.LastWriteUtc);
-                }
+                        foreach (var entry in _fs.List(directory, recurse: false))
+                        {
+                            _touchHeartbeat();
+                            var fileName = Path.GetFileName(entry.Path);
+                            if (ActiveTmpRegistry.IsOwnedStagingFileName(fileName))
+                            {
+                                if (!_tmpRegistry.IsActive(entry.Path) && entry.LastWriteUtc < cutoffUtc)
+                                {
+                                    staleTmps ??= new List<string>();
+                                    staleTmps.Add(entry.Path);
+                                }
 
-                return listing;
+                                continue;
+                            }
+
+                            if (map.Count >= MaxEntriesPerDirectory)
+                            {
+                                return null;
+                            }
+
+                            map[fileName] = new SourceFileStamp(entry.Length, entry.LastWriteUtc);
+                        }
+
+                        return map;
+                    },
+                    _settings.IoTimeoutMs,
+                    ct,
+                    trackHealth: true).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 _logger.LogDebug(ex, "Could not list target directory {Directory}; falling back to per-file checks.", directory);
                 return null;
             }
+
+            _touchHeartbeat();
+
+            if (staleTmps is not null)
+            {
+                foreach (var tmpPath in staleTmps)
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        break;
+                    }
+
+                    try
+                    {
+                        await _ioGuard.RunAsync(targetRoot, () => _fs.Delete(tmpPath), _settings.IoTimeoutMs, ct, trackHealth: false).ConfigureAwait(false);
+                        _tmpRegistry.Unregister(tmpPath);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        _logger.LogWarning(ex, "Could not delete stale staging file during reconciliation: {StagingPath}", tmpPath);
+                    }
+                }
+            }
+
+            return listing;
         }
     }
 
     public void Dispose()
     {
-        Interlocked.Exchange(ref _disposed, 1);
+        lock (_runSync)
+        {
+            _disposed = 1;
+            Interlocked.Increment(ref _passEpoch);
+            _currentPass?.Cancel();
+            _watchdog?.Dispose();
+            _watchdog = null;
+        }
         _timer?.Dispose();
         _timer = null;
         _followUpTimer?.Dispose();

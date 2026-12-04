@@ -4,6 +4,16 @@ internal sealed class FileWatcherManager : IDisposable
     /// ReadDirectoryChangesW rejects buffers larger than 64 KB on network shares (SMB limit).
     /// </summary>
     internal const int MaxNetworkInternalBufferSize = 65536;
+    internal const int MaxEventChannelCapacity = 16384;
+
+    private static readonly HashSet<string> NetworkFileSystemTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "cifs",
+        "smb3",
+        "smbfs",
+        "nfs",
+        "nfs4"
+    };
 
     private readonly record struct WatcherEvent(FileChangeKind Kind, string Path, string? OldPath);
 
@@ -14,15 +24,8 @@ internal sealed class FileWatcherManager : IDisposable
     private readonly Action<string> _onEventsLost;
     private readonly object _sync = new();
 
-    // Watcher callbacks only enqueue; all real work (path rules, metadata IO, scheduling)
-    // runs on the dispatcher. FileSystemWatcher re-arms ReadDirectoryChangesW only after
-    // the handlers return, so slow handlers directly cause kernel buffer overflows.
-    private readonly Channel<WatcherEvent> _events = Channel.CreateUnbounded<WatcherEvent>(new UnboundedChannelOptions
-    {
-        SingleReader = true,
-        SingleWriter = false,
-        AllowSynchronousContinuations = false
-    });
+    private readonly Channel<WatcherEvent> _events;
+    private int _eventsDropped;
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly Task _dispatcher;
 
@@ -30,6 +33,7 @@ internal sealed class FileWatcherManager : IDisposable
     private System.Threading.Timer? _restartTimer;
     private int _restartAttempts;
     private bool _disposed;
+    private bool _isPollingOnly;
 
     private FileSystemEventHandler? _onCreatedHandler;
     private FileSystemEventHandler? _onChangedHandler;
@@ -49,21 +53,43 @@ internal sealed class FileWatcherManager : IDisposable
         _onChange = onChange;
         _onDelete = onDelete;
         _onEventsLost = onEventsLost ?? (static _ => { });
+        _events = Channel.CreateBounded<WatcherEvent>(new BoundedChannelOptions(MaxEventChannelCapacity)
+        {
+            SingleReader = true,
+            FullMode = BoundedChannelFullMode.DropOldest,
+            AllowSynchronousContinuations = false
+        }, _ => Interlocked.Exchange(ref _eventsDropped, 1));
         _dispatcher = Task.Run(DispatchAsync);
     }
 
-    public void Update(SyncOptions settings)
+    public bool IsPollingOnly => Volatile.Read(ref _isPollingOnly);
+
+    public bool Update(SyncOptions settings)
     {
         var needsRestart = false;
+        var pollingOnly = ShouldUsePollingOnly(settings);
+
         lock (_sync)
         {
             if (_disposed)
             {
-                return;
+                return pollingOnly;
             }
 
             CancelRestartTimer();
             DisposeWatcher();
+            Volatile.Write(ref _isPollingOnly, pollingOnly);
+
+            if (pollingOnly)
+            {
+                _logger.LogInformation(
+                    "Rule {RuleId}: FileSystemWatcher disabled (watcher={WatcherMode}, networkSource={IsNetwork}); using reconciliation polling.",
+                    settings.RuleId,
+                    settings.Watcher,
+                    IsNetworkPath(settings.SourceRoot));
+                return true;
+            }
+
             needsRestart = !TryStartWatcher(settings);
         }
 
@@ -71,7 +97,17 @@ internal sealed class FileWatcherManager : IDisposable
         {
             ScheduleRestart();
         }
+
+        return false;
     }
+
+    internal static bool ShouldUsePollingOnly(SyncOptions settings, Func<string, string?>? readProcMounts = null) =>
+        settings.Watcher switch
+        {
+            WatcherMode.Off => true,
+            WatcherMode.On => false,
+            _ => IsNetworkPath(settings.SourceRoot, readProcMounts)
+        };
 
     internal static int GetEffectiveInternalBufferSize(string sourceRoot, int configured)
     {
@@ -79,11 +115,28 @@ internal sealed class FileWatcherManager : IDisposable
         return IsNetworkPath(sourceRoot) ? Math.Min(size, MaxNetworkInternalBufferSize) : size;
     }
 
-    private static bool IsNetworkPath(string path)
+    internal static bool IsNetworkPath(string path, Func<string, string?>? readProcMounts = null)
     {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
         if (path.StartsWith(@"\\", StringComparison.Ordinal) || path.StartsWith("//", StringComparison.Ordinal))
         {
             return true;
+        }
+
+        if (OperatingSystem.IsLinux() || readProcMounts is not null)
+        {
+            var mountsContent = readProcMounts is not null
+                ? readProcMounts("/proc/mounts")
+                : TryReadLinuxProcMounts();
+
+            if (!string.IsNullOrEmpty(mountsContent) && IsLinuxNetworkMount(path, mountsContent))
+            {
+                return true;
+            }
         }
 
         try
@@ -96,6 +149,70 @@ internal sealed class FileWatcherManager : IDisposable
             return false;
         }
     }
+
+    private static string? TryReadLinuxProcMounts()
+    {
+        try
+        {
+            return File.Exists("/proc/mounts") ? File.ReadAllText("/proc/mounts") : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static bool IsLinuxNetworkMount(string path, string mountsContent)
+    {
+        string normalized;
+        try
+        {
+            normalized = Path.GetFullPath(path).Replace('\\', '/').TrimEnd('/');
+            if (normalized.Length == 0)
+            {
+                normalized = "/";
+            }
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+
+        string? bestFsType = null;
+        var bestMountLength = -1;
+
+        foreach (var rawLine in mountsContent.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var parts = rawLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 3)
+            {
+                continue;
+            }
+
+            var mountPoint = parts[1].Replace(@"\040", " ", StringComparison.Ordinal).TrimEnd('/');
+            if (mountPoint.Length == 0)
+            {
+                mountPoint = "/";
+            }
+
+            var fsType = parts[2];
+            var matches = mountPoint == "/"
+                ? normalized.StartsWith("/", StringComparison.Ordinal)
+                : normalized.Equals(mountPoint, StringComparison.Ordinal) ||
+                  normalized.StartsWith(mountPoint + "/", StringComparison.Ordinal);
+
+            if (matches && mountPoint.Length > bestMountLength)
+            {
+                bestMountLength = mountPoint.Length;
+                bestFsType = fsType;
+            }
+        }
+
+        return bestFsType is not null && NetworkFileSystemTypes.Contains(bestFsType);
+    }
+
+    internal void InjectEventForTest(FileChangeKind kind, string path, string? oldPath = null) =>
+        Post(kind, path, oldPath);
 
     private bool TryStartWatcher(SyncOptions settings)
     {
@@ -152,29 +269,134 @@ internal sealed class FileWatcherManager : IDisposable
 
     private async Task DispatchAsync()
     {
+        var pending = new Dictionary<string, (WatcherEvent Event, long DueTicks)>(PathKeyComparer.Comparer);
+        var reader = _events.Reader;
+        var ct = _disposeCts.Token;
+
         try
         {
-            await foreach (var evt in _events.Reader.ReadAllAsync(_disposeCts.Token).ConfigureAwait(false))
+            while (!ct.IsCancellationRequested)
             {
-                try
+                if (pending.Count == 0)
                 {
-                    if (evt.Kind == FileChangeKind.Deleted)
+                    if (!await reader.WaitToReadAsync(ct).ConfigureAwait(false))
                     {
-                        _onDelete(evt.Path);
+                        break;
+                    }
+                }
+                else
+                {
+                    var now = Environment.TickCount64;
+                    var earliestDue = long.MaxValue;
+                    foreach (var entry in pending.Values)
+                    {
+                        if (entry.DueTicks < earliestDue)
+                        {
+                            earliestDue = entry.DueTicks;
+                        }
+                    }
+
+                    var waitMs = Math.Max(0L, earliestDue - now);
+                    if (waitMs > 0 && !reader.TryPeek(out _))
+                    {
+                        using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        var waitTask = reader.WaitToReadAsync(delayCts.Token).AsTask();
+                        var delayTask = Task.Delay((int)Math.Min(waitMs, 5000L), delayCts.Token);
+                        var finished = await Task.WhenAny(waitTask, delayTask).ConfigureAwait(false);
+                        delayCts.Cancel();
+                        if (ReferenceEquals(finished, waitTask))
+                        {
+                            if (!await waitTask.ConfigureAwait(false))
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                var settings = _getSyncOptions();
+                var coalesceMs = Math.Max(0, settings.CoalesceMs);
+
+                for (var i = 0; i < MaxEventChannelCapacity && reader.TryRead(out var evt); i++)
+                {
+                    if (coalesceMs == 0 || evt.Kind is FileChangeKind.Deleted or FileChangeKind.Renamed)
+                    {
+                        pending.Remove(evt.Path);
+                        if (evt.OldPath is not null)
+                        {
+                            pending.Remove(evt.OldPath);
+                        }
+                        DispatchSingle(evt);
                     }
                     else
                     {
-                        _onChange(evt.Kind, evt.Path, evt.OldPath);
+                        if (pending.TryGetValue(evt.Path, out var existing))
+                        {
+                            pending[evt.Path] = (evt, existing.DueTicks);
+                        }
+                        else if (pending.Count < MaxEventChannelCapacity)
+                        {
+                            pending.Add(evt.Path, (evt, Environment.TickCount64 + coalesceMs));
+                        }
+                        else
+                        {
+                            Interlocked.Exchange(ref _eventsDropped, 1);
+                        }
                     }
                 }
-                catch (Exception ex)
+
+                if (Interlocked.Exchange(ref _eventsDropped, 0) != 0)
                 {
-                    _logger.LogError(ex, LogText.Get("WatcherEventDispatchFailed"), evt.Kind, evt.Path);
+                    NotifyEventsLost("WatcherQueueOverflow");
+                }
+
+                if (pending.Count > 0)
+                {
+                    var now = Environment.TickCount64;
+                    List<string>? dueKeys = null;
+                    foreach (var pair in pending)
+                    {
+                        if (pair.Value.DueTicks <= now)
+                        {
+                            dueKeys ??= new List<string>();
+                            dueKeys.Add(pair.Key);
+                        }
+                    }
+
+                    if (dueKeys is not null)
+                    {
+                        foreach (var key in dueKeys)
+                        {
+                            if (pending.Remove(key, out var item))
+                            {
+                                DispatchSingle(item.Event);
+                            }
+                        }
+                    }
                 }
             }
         }
         catch (OperationCanceledException)
         {
+        }
+    }
+
+    private void DispatchSingle(WatcherEvent evt)
+    {
+        try
+        {
+            if (evt.Kind == FileChangeKind.Deleted)
+            {
+                _onDelete(evt.Path);
+            }
+            else
+            {
+                _onChange(evt.Kind, evt.Path, evt.OldPath);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, LogText.Get("WatcherEventDispatchFailed"), evt.Kind, evt.Path);
         }
     }
 
@@ -219,9 +441,6 @@ internal sealed class FileWatcherManager : IDisposable
         var ex = e.GetException();
         if (ex is InternalBufferOverflowException)
         {
-            // The watcher keeps running after an overflow; only the notifications that did not
-            // fit in the buffer were dropped. Restarting would add a blind window, so keep it
-            // running and let reconciliation recover the lost changes right away.
             _logger.LogWarning(ex, LogText.Get("WatcherBufferOverflow"), _getSyncOptions().SourceRoot);
             NotifyEventsLost("WatcherBufferOverflow");
             return;
@@ -247,7 +466,7 @@ internal sealed class FileWatcherManager : IDisposable
     {
         lock (_sync)
         {
-            if (_disposed || _restartTimer is not null)
+            if (_disposed || _restartTimer is not null || Volatile.Read(ref _isPollingOnly))
             {
                 return;
             }
@@ -266,7 +485,7 @@ internal sealed class FileWatcherManager : IDisposable
                 {
                     lock (_sync)
                     {
-                        if (_disposed)
+                        if (_disposed || Volatile.Read(ref _isPollingOnly))
                         {
                             return;
                         }
@@ -279,7 +498,6 @@ internal sealed class FileWatcherManager : IDisposable
                     if (restarted)
                     {
                         _logger.LogInformation(LogText.Get("WatcherRestarted"), _restartAttempts);
-                        // Anything that changed while the watcher was down was never reported.
                         NotifyEventsLost("WatcherRestarted");
                     }
                     else

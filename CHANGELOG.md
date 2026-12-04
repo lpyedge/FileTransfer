@@ -6,6 +6,18 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Added `IRemoteFs` + `IoGuard` abandon-on-timeout wrapper with half-open single-probe circuit breaking (`TryAcquireProbe`) and per-endpoint abandoned I/O cap (`maxAbandonedPerEndpoint`).
+- Replaced all in-worker sleep/retry loops (transfer, source deletion, trash move, and `StableSize` readiness checks) with single-attempt work items and off-worker delayed requeue (`RequestCopyAfter`).
+- Added reconciliation watchdog with heartbeat, hard timeout (`reconcileHardTimeoutMs`), and epoch fencing so hung network enumerations auto-recover.
+- Replaced startup recursive staging-file scan and legacy probe cleanup with `ActiveTmpRegistry` tracking, reconciliation piggyback orphan `.tmp` reclamation, and bounded best-effort cleanup on stop.
+- Removed `StartupInventoryReporter` and moved initial-scan skip seeding off the startup lock so `StartAsync` and hot-reload remain non-blocking.
+- Bypassed `ResolvedTargetPathCache` and per-file `FileInfo` lookups for static templates, removed `ObserveSourceVersion` steady-state scheduler entries, and added zero-I/O watcher dispatching with per-path event coalescing (`coalesceMs`).
+- Added `watcher: auto|on|off` (detecting Windows UNC/mapped network drives and Linux `/proc/mounts` `cifs`/`smb3`/`nfs`/`nfs4`) to automatically fall back to 15s reconciliation polling on network sources.
+- Limit filesystem operations before dispatch and retain ownership of streams, buffers, and destination mutations until stalled I/O returns.
+- Restart stalled reconciliation independently of the periodic polling interval, and trigger catch-up when the watcher queue overflows.
+- Preserve a target created during staging when overwrite is disabled. Bound the startup wait for the initial-scan journal so files written during normal startup can still sync.
+
+- Removed `Hash` verification mode for performance (legacy `verificationMode: Hash` configs downgrade to `LengthAndTimestamp` with a startup warning); changed `skipInitialScan` default to `true`.
 - Target availability is now driven by real operations with exponential backoff; no health probe files are created.
 - In-flight copies now use a unique sibling `.tmp` file in the destination directory instead of creating `.filetransfer-staging` directories.
 - Delete handling keeps existing target files in place by default. `.trash` backups now require `backupDeletedTargetsToTrash: true`.

@@ -5,6 +5,7 @@ internal sealed class MainService : BackgroundService
     private readonly ILogger<MainService> _logger;
     private readonly ISyncOptionsProvider _settingsProvider;
     private readonly AppPathsOptions _appPaths;
+    private readonly IRemoteFs _fs;
     private readonly PathTemplateRenderer _templateRenderer = new();
     private readonly Dictionary<string, SyncRuleRuntime> _runtimes = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _applySync = new();
@@ -12,35 +13,56 @@ internal sealed class MainService : BackgroundService
     private FileTransferCoordinator? _transfers;
     private CancellationToken _stopToken;
     private bool _subscribed;
+    private DateTime _startedUtc;
+    private readonly TaskCompletionSource<Task> _startup = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private readonly Counter<long> _copiedCounter = ServiceMeter.CreateCounter<long>("files_copied");
     private readonly Counter<long> _deletedCounter = ServiceMeter.CreateCounter<long>("files_moved_to_trash");
     private readonly Counter<long> _reconcileCounter = ServiceMeter.CreateCounter<long>("reconcile_runs");
 
-    public MainService(ILogger<MainService> logger, ISyncOptionsProvider settingsProvider, AppPathsOptions appPaths)
+    public MainService(
+        ILogger<MainService> logger,
+        ISyncOptionsProvider settingsProvider,
+        AppPathsOptions appPaths,
+        IRemoteFs? remoteFs = null)
     {
         _logger = logger;
         _settingsProvider = settingsProvider;
         _appPaths = appPaths;
+        _fs = remoteFs ?? PhysicalFs.Instance;
     }
 
-    public override Task StartAsync(CancellationToken cancellationToken)
+    public override async Task StartAsync(CancellationToken cancellationToken)
     {
+        _startedUtc = DateTime.UtcNow;
         _settingsProvider.OptionsChanged += OnOptionsChanged;
         _subscribed = true;
-        return base.StartAsync(cancellationToken);
+        await base.StartAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            // Bound the wait for watcher setup and the startup scan.
+            await _startup.Task.Unwrap().WaitAsync(TimeSpan.FromMilliseconds(250), cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+        }
     }
 
     protected override Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _stopToken = stoppingToken;
-        if (ApplySyncOptions(_settingsProvider.Current))
+        lock (_applySync)
         {
-            _logger.LogInformation(LogText.Get("ServiceStarted"));
-        }
-        else
-        {
-            _logger.LogError(LogText.Get("ServiceStartConfigFailed"));
+            if (ApplySyncOptions(_settingsProvider.Current, _startedUtc))
+            {
+                _logger.LogInformation(LogText.Get("ServiceStarted"));
+            }
+            else
+            {
+                _logger.LogError(LogText.Get("ServiceStartConfigFailed"));
+            }
+
+            _startup.TrySetResult(Task.WhenAll(_runtimes.Values.Select(runtime => runtime.InitialScan)));
         }
 
         return Task.Delay(Timeout.Infinite, stoppingToken);
@@ -65,7 +87,7 @@ internal sealed class MainService : BackgroundService
         }
     }
 
-    private bool ApplySyncOptions(IReadOnlyList<SyncOptions> candidates)
+    private bool ApplySyncOptions(IReadOnlyList<SyncOptions> candidates, DateTime? startupUtc = null)
     {
         lock (_applySync)
         {
@@ -113,12 +135,13 @@ internal sealed class MainService : BackgroundService
                         _reconcileCounter,
                         resolvedTargetPathStateStore,
                         initialScanSkipStateStore,
-                        prepared);
+                        prepared,
+                        _fs);
                     _runtimes.Add(prepared.RuntimeKey, runtime);
                     _logger.LogInformation(LogText.Get("RuntimeStarted"), prepared.RuntimeKey);
                 }
 
-                runtime.Update(prepared, _stopToken);
+                runtime.Update(prepared, _stopToken, startupUtc ?? DateTime.UtcNow);
             }
 
             var firstRuntime = _runtimes.Values.FirstOrDefault();

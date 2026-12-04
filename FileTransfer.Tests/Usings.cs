@@ -8,4 +8,4 @@ global using System.Reflection;
 global using System.Text.RegularExpressions;
 global using System.Xml.Linq;
 
-[assembly: CollectionBehavior(DisableTestParallelization = true)]
+[assembly: Xunit.v3.Parallelization(Mode = Xunit.Sdk.ParallelMode.None)]

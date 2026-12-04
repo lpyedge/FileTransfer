@@ -5,6 +5,95 @@ namespace FileTransfer.Tests;
 public class FileTransferCoordinatorCopyRaceTests
 {
     [Fact]
+    public async Task TimedOutCommit_CannotOverwriteTheNewerGenerationAfterItResumes()
+    {
+        using var temp = new TempRoot();
+        var fs = new FaultyFs();
+        using var fixture = new FileTransferCoordinatorDeleteRaceTests.CoordinatorFixture(temp, settings =>
+        {
+            settings.IoTimeoutMs = 100;
+            settings.MaxAttemptsPerPath = 100;
+            settings.MaxRetryDelayMs = 100;
+        }, remoteFs: fs);
+        var ct = TestContext.Current.CancellationToken;
+        var source = Path.Combine(fixture.Settings.SourceRoot, "latest.txt");
+        var targetRoot = fixture.Settings.TargetRoots[0];
+        var target = Path.Combine(targetRoot, "latest.txt");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var moves = 0;
+        fs.AddRule(new FaultRule
+        {
+            PathPrefix = targetRoot,
+            Operation = FsOp.Move,
+            OnInvoke = (_, _) =>
+            {
+                if (Interlocked.Increment(ref moves) == 1)
+                {
+                    entered.SetResult();
+                    release.Wait(ct);
+                }
+            }
+        });
+        fs.AddRule(new FaultRule
+        {
+            PathPrefix = targetRoot,
+            Operation = FsOp.Delete,
+            ThrowFactory = _ => release.IsSet ? null : new IOException("Staging delete temporarily unavailable.")
+        });
+
+        try
+        {
+            await File.WriteAllTextAsync(source, "old", ct);
+            fixture.Coordinator.QueueCopy(source, "old", ct);
+            await entered.Task.WaitAsync(ct);
+            await AsyncAssert.WaitForConditionAsync(() => fixture.Coordinator.IoGuard.GetAbandonedCount(targetRoot) == 1,
+                TimeSpan.FromSeconds(3));
+
+            await File.WriteAllTextAsync(source, "latest", ct);
+            fixture.Coordinator.QueueCopy(source, "latest", ct);
+            var independentSource = Path.Combine(fixture.Settings.SourceRoot, "independent.txt");
+            var independentTarget = Path.Combine(targetRoot, "independent.txt");
+            await File.WriteAllTextAsync(independentSource, "independent", ct);
+            fixture.Coordinator.QueueCopy(independentSource, "independent", ct);
+            await AsyncAssert.WaitForConditionAsync(() => File.Exists(independentTarget), TimeSpan.FromSeconds(3));
+            Assert.False(File.Exists(target));
+
+            release.Set();
+            await AsyncAssert.WaitForConditionAsync(() => File.Exists(target) && File.ReadAllText(target) == "latest",
+                TimeSpan.FromSeconds(3));
+            Assert.Equal(0, fixture.Coordinator.IoGuard.GetAbandonedCount(targetRoot));
+        }
+        finally
+        {
+            release.Set();
+        }
+    }
+
+    [Fact]
+    public async Task OverwriteDisabled_DestinationCreatedDuringCopyIsPreserved()
+    {
+        using var temp = new TempRoot();
+        using var fixture = new FileTransferCoordinatorDeleteRaceTests.CoordinatorFixture(temp,
+            settings => settings.OverwriteExisting = false);
+        var source = Path.Combine(fixture.Settings.SourceRoot, "concurrent.txt");
+        var target = Path.Combine(fixture.Settings.TargetRoots[0], "concurrent.txt");
+        await File.WriteAllTextAsync(source, "source", TestContext.Current.CancellationToken);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Coordinator.BeforeCommitAsync = async (_, _) =>
+        {
+            await File.WriteAllTextAsync(target, "external", TestContext.Current.CancellationToken);
+            entered.TrySetResult();
+        };
+
+        fixture.Coordinator.QueueCopy(source, "concurrent", TestContext.Current.CancellationToken);
+        await entered.Task.WaitAsync(TestContext.Current.CancellationToken);
+        await AsyncAssert.WaitForConditionAsync(() => fixture.Coordinator.Scheduler.StateCount == 0, TimeSpan.FromSeconds(5));
+        Assert.Equal("external", await File.ReadAllTextAsync(target, TestContext.Current.CancellationToken));
+        Assert.Empty(Directory.EnumerateFiles(fixture.Settings.TargetRoots[0], "*.tmp"));
+    }
+
+    [Fact]
     public async Task SourceChangesDuringStagingCopy_OldGenerationNeverCommits()
     {
         using var temp = new TempRoot();
@@ -18,7 +107,7 @@ public class FileTransferCoordinatorCopyRaceTests
                 firstCopyStarted.TrySetResult();
                 await releaseFirstCopy.Task;
                 await WriteStagingAsync(staging, "old", stamp);
-                return new StagedCopyResult(stamp, null);
+                return new StagedCopyResult(stamp);
             }
 
             return await CopyCurrentAsync(source, stamp, staging, settings, token);
@@ -181,35 +270,6 @@ public class FileTransferCoordinatorCopyRaceTests
         release.TrySetResult();
     }
 
-    [Fact]
-    public async Task OverwriteExistingFalse_DifferentHashes_IsNotCompleted()
-    {
-        using var temp = new TempRoot();
-        using var fixture = new FileTransferCoordinatorDeleteRaceTests.CoordinatorFixture(temp, settings =>
-        {
-            settings.OverwriteExisting = false;
-            settings.ComparisonMode = ComparisonMode.Hash;
-        });
-        var (sourcePath, destinationPath) = await fixture.CreateSourceWithTargetAsync(
-            "hash-conflict.txt",
-            "source1",
-            "target1");
-        var compared = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var release = NewSignal();
-        fixture.Coordinator.FileHashProvider = (path, _, _) =>
-            Task.FromResult<string?>(PathKeyComparer.Equals(path, sourcePath) ? "SOURCE" : "TARGET");
-        fixture.Coordinator.AfterExistingTargetComparisonAsync = async (_, _, matches) =>
-        {
-            compared.TrySetResult(matches);
-            await release.Task;
-        };
-
-        fixture.Coordinator.QueueCopy(sourcePath, "hash-conflict", TestContext.Current.CancellationToken);
-        Assert.False(await compared.Task.WaitAsync(TestContext.Current.CancellationToken));
-        Assert.Equal("target1", await File.ReadAllTextAsync(destinationPath, TestContext.Current.CancellationToken));
-        Assert.True(File.Exists(sourcePath));
-        release.TrySetResult();
-    }
 
     [Fact]
     public async Task ReconciliationRequestCopy_DoesNotCancelSameVersionTransfer()
@@ -235,12 +295,6 @@ public class FileTransferCoordinatorCopyRaceTests
 
         fixture.Coordinator.QueueCopy(sourcePath, "watcher", TestContext.Current.CancellationToken);
         await copyStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
-        var info = new FileInfo(sourcePath);
-        fixture.Coordinator.ObserveSourceVersion(
-            sourcePath,
-            new SourceFileStamp(info.Length, info.LastWriteTimeUtc),
-            "reconcile",
-            TestContext.Current.CancellationToken);
         fixture.Coordinator.RequestCopy(sourcePath, "reconcile", TestContext.Current.CancellationToken);
 
         Assert.False(activeToken.IsCancellationRequested);
@@ -249,51 +303,6 @@ public class FileTransferCoordinatorCopyRaceTests
         Assert.Equal(1, Volatile.Read(ref calls));
     }
 
-    [Fact]
-    public async Task ReconciliationObservesNewStamp_CancelsOldTransferAndRunsLatest()
-    {
-        using var temp = new TempRoot();
-        var firstStarted = NewSignal();
-        var firstCancelled = NewSignal();
-        var calls = 0;
-        var copier = new DelegateStagingFileCopier(async (source, stamp, staging, settings, token) =>
-        {
-            if (Interlocked.Increment(ref calls) == 1)
-            {
-                firstStarted.TrySetResult();
-                try
-                {
-                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
-                }
-                catch (OperationCanceledException)
-                {
-                    firstCancelled.TrySetResult();
-                    throw;
-                }
-            }
-
-            return await CopyCurrentAsync(source, stamp, staging, settings, token);
-        });
-        using var fixture = new FileTransferCoordinatorDeleteRaceTests.CoordinatorFixture(temp, null, copier);
-        var (sourcePath, destinationPath) = await fixture.CreateSourceWithTargetAsync(
-            "observed-change.txt",
-            "old",
-            "baseline");
-
-        fixture.Coordinator.QueueCopy(sourcePath, "watcher", TestContext.Current.CancellationToken);
-        await firstStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
-        await File.WriteAllTextAsync(sourcePath, "new-observed-generation", TestContext.Current.CancellationToken);
-        var info = new FileInfo(sourcePath);
-        fixture.Coordinator.ObserveSourceVersion(
-            sourcePath,
-            new SourceFileStamp(info.Length, info.LastWriteTimeUtc),
-            "reconcile",
-            TestContext.Current.CancellationToken);
-
-        await firstCancelled.Task.WaitAsync(TestContext.Current.CancellationToken);
-        await WaitForContentAsync(destinationPath, "new-observed-generation");
-        Assert.Equal(2, Volatile.Read(ref calls));
-    }
 
     [Fact]
     public async Task StagingVerificationFailure_PreservesExistingDestination()
@@ -348,13 +357,7 @@ public class FileTransferCoordinatorCopyRaceTests
     {
         var content = await File.ReadAllTextAsync(sourcePath, token);
         await WriteStagingAsync(stagingPath, content, stamp);
-        string? hash = null;
-        if (settings.ComparisonMode == ComparisonMode.Hash)
-        {
-            hash = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(stagingPath, token)));
-        }
-
-        return new StagedCopyResult(stamp, hash);
+        return new StagedCopyResult(stamp);
     }
 
     private static async Task WriteStagingAsync(string stagingPath, string content, SourceFileStamp stamp)

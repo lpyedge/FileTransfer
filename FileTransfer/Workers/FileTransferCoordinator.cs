@@ -1,5 +1,8 @@
 internal sealed class FileTransferCoordinator : IDisposable
 {
+    private sealed class DestinationAlreadyExistsException : Exception;
+    private static readonly ConcurrentDictionary<string, byte> InFlightMutations = new(PathKeyComparer.Comparer);
+
     private readonly ILogger _logger;
     private readonly TargetHealthRegistry _targetHealthRegistry;
     private readonly Func<SyncOptions> _getSyncOptions;
@@ -9,7 +12,14 @@ internal sealed class FileTransferCoordinator : IDisposable
     private readonly Counter<long> _deletedCounter;
     private readonly ResolvedTargetPathCache _resolvedTargets;
     private readonly LatestPathWorkScheduler _scheduler;
+    private readonly IRemoteFs _fs;
+    private readonly IoGuard _ioGuard;
+    private readonly ActiveTmpRegistry _tmpRegistry;
     private readonly IStagingFileCopier _stagingFileCopier;
+    private readonly ConcurrentDictionary<string, ReadyProgress> _readyStates = new(PathKeyComparer.Comparer);
+    private readonly ConcurrentDictionary<string, CopyAttemptState> _copyAttempts = new(PathKeyComparer.Comparer);
+    private readonly ConcurrentDictionary<string, int> _deleteAttempts = new(PathKeyComparer.Comparer);
+    private CancellationToken _stopToken;
     private int _disposed;
 
     public FileTransferCoordinator(
@@ -21,7 +31,10 @@ internal sealed class FileTransferCoordinator : IDisposable
         Counter<long> deletedCounter,
         ResolvedTargetPathStateStore resolvedTargetPathStateStore,
         InitialScanSkipStateStore initialScanSkipStateStore,
-        IStagingFileCopier? stagingFileCopier = null)
+        IStagingFileCopier? stagingFileCopier = null,
+        IRemoteFs? remoteFs = null,
+        IoGuard? ioGuard = null,
+        ActiveTmpRegistry? tmpRegistry = null)
     {
         _logger = logger;
         _targetHealthRegistry = targetHealthRegistry;
@@ -31,13 +44,20 @@ internal sealed class FileTransferCoordinator : IDisposable
         _copiedCounter = copiedCounter;
         _deletedCounter = deletedCounter;
         var initialSettings = getSyncOptions();
-        _stagingFileCopier = stagingFileCopier ?? new StagingFileCopier(logger);
-        FileHashProvider = ComputeFileHashAsync;
+        _fs = remoteFs ?? PhysicalFs.Instance;
+        _ioGuard = ioGuard ?? new IoGuard(targetHealthRegistry, getSyncOptions, logger);
+        _tmpRegistry = tmpRegistry ?? new ActiveTmpRegistry();
+        _stagingFileCopier = stagingFileCopier ?? new StagingFileCopier(logger, null, _fs, _ioGuard, _tmpRegistry);
         _scheduler = new LatestPathWorkScheduler(logger, initialSettings.MaxParallelTransfers, ProcessWorkItemAsync);
         _resolvedTargets = new ResolvedTargetPathCache(logger, resolvedTargetPathStateStore, initialSettings.RuntimeId, ownsStore: true);
     }
 
     public ConcurrentDictionary<string, FileTransferFingerprint> Fingerprints { get; } = new(PathKeyComparer.Comparer);
+
+    internal LatestPathWorkScheduler Scheduler => _scheduler;
+    internal IoGuard IoGuard => _ioGuard;
+    internal ActiveTmpRegistry TmpRegistry => _tmpRegistry;
+    internal IRemoteFs RemoteFs => _fs;
 
     internal Func<PathWorkItem, string, Task> BeforeTrashMoveAsync { get; set; } = static (_, _) => Task.CompletedTask;
     internal Func<PathWorkItem, string, Task> AfterTrashMoveAsync { get; set; } = static (_, _) => Task.CompletedTask;
@@ -45,11 +65,10 @@ internal sealed class FileTransferCoordinator : IDisposable
     internal Func<PathWorkItem, string, Task> BeforeCommitAsync { get; set; } = static (_, _) => Task.CompletedTask;
     internal Func<PathWorkItem, string, Task> BeforeSourceDeleteAsync { get; set; } = static (_, _) => Task.CompletedTask;
     internal Func<PathWorkItem, Task> AfterDeleteProcessingAsync { get; set; } = static _ => Task.CompletedTask;
-    internal Func<string, SourcePresence> SourcePresenceProbe { get; set; } = ProbeSourcePresence;
-    internal Func<string, SyncOptions, CancellationToken, Task<string?>> FileHashProvider { get; set; }
+    internal Func<string, SourcePresence>? SourcePresenceProbe { get; set; }
     internal Func<PathWorkItem, string, bool, Task> AfterExistingTargetComparisonAsync { get; set; } =
         static (_, _, _) => Task.CompletedTask;
-    internal Func<string, SourceFileStamp> ReadyFileInfoProvider { get; set; } = ReadReadyFileInfo;
+    internal Func<string, SourceFileStamp>? ReadyFileInfoProvider { get; set; }
 
     public void UpdateSyncOptions(SyncOptions settings)
     {
@@ -77,7 +96,6 @@ internal sealed class FileTransferCoordinator : IDisposable
         return true;
     }
 
-
     public bool TryResolveTargetPath(string sourcePath, string targetRoot, out string targetPath)
     {
         targetPath = string.Empty;
@@ -91,6 +109,12 @@ internal sealed class FileTransferCoordinator : IDisposable
         return TryGetOrCreateResolvedTargetPath(sourcePath, targetRoot, mapper, out targetPath);
     }
 
+    internal async Task<string?> ResolveTargetPathAsync(string sourcePath, string targetRoot, CancellationToken ct)
+    {
+        var mapper = _getPathMapper();
+        return mapper is null ? null : await ResolveCopyTargetAsync(sourcePath, targetRoot, mapper, _getSyncOptions(), ct).ConfigureAwait(false);
+    }
+
     public void QueueCopy(string sourcePath, string label, CancellationToken stopToken)
     {
         if (Volatile.Read(ref _disposed) != 0 || stopToken.IsCancellationRequested)
@@ -98,6 +122,7 @@ internal sealed class FileTransferCoordinator : IDisposable
             return;
         }
 
+        _stopToken = stopToken;
         if (!TryNormalizeSourcePath(sourcePath, out var normalized))
         {
             return;
@@ -114,6 +139,7 @@ internal sealed class FileTransferCoordinator : IDisposable
             return;
         }
 
+        _stopToken = stopToken;
         if (!TryNormalizeSourcePath(sourcePath, out var normalized))
         {
             return;
@@ -124,17 +150,49 @@ internal sealed class FileTransferCoordinator : IDisposable
 
     public void RequestCopy(string sourcePath, string label, CancellationToken stopToken)
     {
+        if (Volatile.Read(ref _disposed) != 0 || stopToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        _stopToken = stopToken;
         if (TryNormalizeSourcePath(sourcePath, out var normalized))
         {
             _scheduler.RequestCopy(normalized, label, stopToken);
         }
     }
 
-    public void ObserveSourceVersion(string sourcePath, SourceFileStamp stamp, string label, CancellationToken stopToken)
+    public async Task CleanupTrackedTmpFilesAsync(TimeSpan totalBudget)
     {
-        if (TryNormalizeSourcePath(sourcePath, out var normalized))
+        var tracked = _tmpRegistry.GetAllTracked();
+        if (tracked.Count == 0)
         {
-            _scheduler.ObservePresent(normalized, stamp, label, stopToken);
+            return;
+        }
+
+        var deadline = DateTime.UtcNow.Add(totalBudget);
+        foreach (var (tmpPath, targetRoot) in tracked)
+        {
+            var remainingMs = (int)(deadline - DateTime.UtcNow).TotalMilliseconds;
+            if (remainingMs <= 0)
+            {
+                break;
+            }
+
+            try
+            {
+                await _ioGuard.RunAsync(
+                    targetRoot,
+                    () => _fs.Delete(tmpPath),
+                    Math.Min(remainingMs, 1000),
+                    CancellationToken.None,
+                    trackHealth: false).ConfigureAwait(false);
+                _tmpRegistry.Unregister(tmpPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException)
+            {
+                _logger.LogDebug(ex, "Best-effort stop cleanup skipped staging file: {StagingPath}", tmpPath);
+            }
         }
     }
 
@@ -146,10 +204,21 @@ internal sealed class FileTransferCoordinator : IDisposable
         }
 
         _scheduler.Dispose();
+        try
+        {
+            CleanupTrackedTmpFilesAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Best-effort staging cleanup during dispose failed.");
+        }
+
         _resolvedTargets.Dispose();
+        _readyStates.Clear();
+        _copyAttempts.Clear();
+        _deleteAttempts.Clear();
         Fingerprints.Clear();
     }
-
 
     private Task ProcessWorkItemAsync(PathWorkItem item, CancellationToken ct) =>
         item.DesiredState == DesiredSourceState.Present
@@ -164,6 +233,7 @@ internal sealed class FileTransferCoordinator : IDisposable
             var settings = _getSyncOptions();
             if (_initialScanSkipStateStore.IsSkipped(settings.RuntimeId, sourcePath))
             {
+                ClearCopyTransientState(sourcePath);
                 return;
             }
 
@@ -176,10 +246,12 @@ internal sealed class FileTransferCoordinator : IDisposable
 
             if (TrySkipExcluded(mapper, sourcePath, LogText.Get("CopyContext")))
             {
+                ClearCopyTransientState(sourcePath);
                 return;
             }
 
-            if (!await WaitForReadyFileAsync(sourcePath, settings, ct).ConfigureAwait(false))
+            var readiness = await CheckReadyOnceAsync(item, settings, ct).ConfigureAwait(false);
+            if (readiness.Status != ReadyStatus.Ready)
             {
                 return;
             }
@@ -189,20 +261,14 @@ internal sealed class FileTransferCoordinator : IDisposable
                 return;
             }
 
-            var sourceInfo = new FileInfo(sourcePath);
-            if (!sourceInfo.Exists)
+            var sourceStamp = readiness.Stamp;
+            if (await ShouldSkipCopyAsync(sourcePath, sourceStamp, settings, mapper, ct).ConfigureAwait(false))
             {
+                ClearCopyTransientState(sourcePath);
                 return;
             }
 
-            var sourceStamp = new SourceFileStamp(sourceInfo.Length, sourceInfo.LastWriteTimeUtc);
-
-            if (await ShouldSkipCopyAsync(sourcePath, settings, mapper, ct).ConfigureAwait(false))
-            {
-                return;
-            }
-
-            await TransferToConfiguredTargetsAsync(item, sourceStamp, settings, mapper, ct).ConfigureAwait(false);
+            await TransferOnceAsync(item, sourceStamp, settings, mapper, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -219,13 +285,18 @@ internal sealed class FileTransferCoordinator : IDisposable
         var sourcePath = item.SourcePath;
         try
         {
-            if (!CanContinueAbsentWork(item, sourcePath))
+            ClearCopyTransientState(sourcePath);
+
+            if (!await CanContinueAbsentWorkAsync(item, sourcePath, ct).ConfigureAwait(false))
             {
+                _deleteAttempts.TryRemove(sourcePath, out _);
                 return;
             }
+
             var settings = _getSyncOptions();
             if (_initialScanSkipStateStore.IsSkipped(settings.RuntimeId, sourcePath))
             {
+                _deleteAttempts.TryRemove(sourcePath, out _);
                 return;
             }
 
@@ -238,18 +309,37 @@ internal sealed class FileTransferCoordinator : IDisposable
 
             if (TrySkipExcluded(mapper, sourcePath, LogText.Get("DeleteSyncContext")))
             {
+                _deleteAttempts.TryRemove(sourcePath, out _);
                 return;
             }
 
+            var needsRetry = false;
             foreach (var targetRoot in settings.TargetRoots)
             {
-                if (!CanContinueAbsentWork(item, sourcePath))
+                if (!await CanContinueAbsentWorkAsync(item, sourcePath, ct).ConfigureAwait(false))
                 {
+                    _deleteAttempts.TryRemove(sourcePath, out _);
                     return;
                 }
 
                 var candidate = GetResolvedTargetPathForDelete(sourcePath, targetRoot, mapper);
-                if (string.IsNullOrEmpty(candidate) || !File.Exists(candidate))
+                if (string.IsNullOrEmpty(candidate))
+                {
+                    continue;
+                }
+
+                FsStamp? destStamp;
+                try
+                {
+                    destStamp = await _ioGuard.RunAsync(targetRoot, () => _fs.Stat(candidate), settings.IoTimeoutMs, ct, trackHealth: true).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is EndpointUnavailableException or IoTimeoutException or IOException or UnauthorizedAccessException)
+                {
+                    needsRetry = true;
+                    continue;
+                }
+
+                if (destStamp is null)
                 {
                     continue;
                 }
@@ -257,16 +347,21 @@ internal sealed class FileTransferCoordinator : IDisposable
                 if (!settings.BackupDeletedTargetsToTrash)
                 {
                     await BeforeDeleteStateForgetAsync(item, candidate).ConfigureAwait(false);
-                    if (CanContinueAbsentWork(item, sourcePath))
+                    if (await CanContinueAbsentWorkAsync(item, sourcePath, ct).ConfigureAwait(false))
                     {
                         ForgetDeletedTargetState(sourcePath, candidate, settings);
                     }
+
                     continue;
                 }
 
                 try
                 {
-                    await MoveToTrashWithRetryAsync(item, candidate, settings, mapper, ct).ConfigureAwait(false);
+                    var moved = await MoveToTrashOnceAsync(item, targetRoot, candidate, settings, mapper, ct).ConfigureAwait(false);
+                    if (!moved)
+                    {
+                        needsRetry = true;
+                    }
                 }
                 catch (OperationCanceledException)
                 {
@@ -275,7 +370,27 @@ internal sealed class FileTransferCoordinator : IDisposable
                 catch (Exception ex)
                 {
                     FileOperationErrorHandler.Log(_logger, ex, LogText.Get("MoveToTrashOperation"), candidate);
+                    needsRetry = true;
                 }
+            }
+
+            if (needsRetry && !ct.IsCancellationRequested)
+            {
+                var attempts = _deleteAttempts.AddOrUpdate(sourcePath, 1, static (_, c) => c + 1);
+                if (attempts < settings.MaxAttemptsPerPath)
+                {
+                    var delayMs = ComputeBackoffDelayMs(settings, attempts);
+                    _scheduler.RequestAfter(item, TimeSpan.FromMilliseconds(delayMs), _stopToken);
+                }
+                else
+                {
+                    _deleteAttempts.TryRemove(sourcePath, out _);
+                    _logger.LogWarning(LogText.Get("TrashMoveTimeout"), sourcePath);
+                }
+            }
+            else
+            {
+                _deleteAttempts.TryRemove(sourcePath, out _);
             }
         }
         catch (OperationCanceledException)
@@ -306,27 +421,32 @@ internal sealed class FileTransferCoordinator : IDisposable
 
     internal enum SourcePresence { Present, Missing, Unknown }
 
-    private static SourcePresence ProbeSourcePresence(string path)
+    private async Task<SourcePresence> ProbeSourcePresenceAsync(string path, SyncOptions settings, CancellationToken ct)
     {
+        if (SourcePresenceProbe is not null)
+        {
+            return await _ioGuard.RunAsync(settings.SourceRoot, () => SourcePresenceProbe(path), settings.IoTimeoutMs, ct, trackHealth: false).ConfigureAwait(false);
+        }
+
         try
         {
-            _ = File.GetAttributes(path);
-            return SourcePresence.Present;
+            var stamp = await _ioGuard.RunAsync(settings.SourceRoot, () => _fs.Stat(path), settings.IoTimeoutMs, ct, trackHealth: false).ConfigureAwait(false);
+            return stamp is not null ? SourcePresence.Present : SourcePresence.Missing;
         }
-        catch (FileNotFoundException) { return SourcePresence.Missing; }
-        catch (DirectoryNotFoundException) { return SourcePresence.Missing; }
-        catch (IOException) { return SourcePresence.Unknown; }
-        catch (UnauthorizedAccessException) { return SourcePresence.Unknown; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return SourcePresence.Unknown;
+        }
     }
 
-    private bool CanContinueAbsentWork(PathWorkItem item, string sourcePath)
+    private async Task<bool> CanContinueAbsentWorkAsync(PathWorkItem item, string sourcePath, CancellationToken ct)
     {
         if (!_scheduler.IsCurrent(sourcePath, item.Generation, DesiredSourceState.Absent))
         {
             return false;
         }
 
-        var presence = SourcePresenceProbe(sourcePath);
+        var presence = await ProbeSourcePresenceAsync(sourcePath, _getSyncOptions(), ct).ConfigureAwait(false);
         if (presence == SourcePresence.Missing)
         {
             return true;
@@ -334,8 +454,6 @@ internal sealed class FileTransferCoordinator : IDisposable
 
         if (presence == SourcePresence.Present)
         {
-            // A delete notification may run after a recreation.  Make the
-            // observed state explicit so the latest content is processed.
             QueueCopy(sourcePath, "Recreated", CancellationToken.None);
         }
         else
@@ -350,6 +468,12 @@ internal sealed class FileTransferCoordinator : IDisposable
     {
         Fingerprints.TryRemove(sourcePath, out _);
         _resolvedTargets.RemoveSource(sourcePath, _getSyncOptions().TargetRoots);
+    }
+
+    private void ClearCopyTransientState(string sourcePath)
+    {
+        _readyStates.TryRemove(sourcePath, out _);
+        _copyAttempts.TryRemove(sourcePath, out _);
     }
 
     private bool TryNormalizeSourcePath(string path, out string normalized)
@@ -374,130 +498,164 @@ internal sealed class FileTransferCoordinator : IDisposable
         }
     }
 
-    private async Task<bool> WaitForReadyFileAsync(string sourcePath, SyncOptions settings, CancellationToken ct)
+    private enum ReadyStatus { Ready, Pending, Missing, TimedOut }
+
+    private readonly record struct ReadyCheckResult(ReadyStatus Status, SourceFileStamp Stamp);
+
+    private sealed class ReadyProgress
     {
+        public long Generation;
+        public DateTime FirstSeenUtc;
+        public SourceFileStamp? LastStamp;
+        public int StableCount;
+    }
+
+    private sealed class CopyAttemptState
+    {
+        public long Generation;
+        public SourceFileStamp Stamp;
+        public int Attempts;
+        public HashSet<string> CompletedTargets { get; } = new(PathKeyComparer.Comparer);
+    }
+
+    private async Task<ReadyCheckResult> CheckReadyOnceAsync(PathWorkItem item, SyncOptions settings, CancellationToken ct)
+    {
+        var sourcePath = item.SourcePath;
         var readySignal = settings.ReadySignal ?? new ReadySignalOptions();
         readySignal.ApplyDefaults();
 
         if (readySignal.Mode == ReadySignalMode.RenameOnly)
         {
-            return File.Exists(sourcePath);
+            var stamp = await StatSourceAsync(sourcePath, settings, ct).ConfigureAwait(false);
+            if (stamp is null)
+            {
+                _readyStates.TryRemove(sourcePath, out _);
+                return new ReadyCheckResult(ReadyStatus.Missing, default);
+            }
+
+            _readyStates.TryRemove(sourcePath, out _);
+            return new ReadyCheckResult(ReadyStatus.Ready, new SourceFileStamp(stamp.Value.Length, stamp.Value.LastWriteUtc));
         }
 
-        var deadline = DateTime.UtcNow.AddMilliseconds(readySignal.TimeoutMs);
-        long? previousLength = null;
-        DateTime? previousLastWriteUtc = null;
-        var stableCount = 0;
+        var now = DateTime.UtcNow;
+        var progress = _readyStates.AddOrUpdate(
+            sourcePath,
+            _ => new ReadyProgress { Generation = item.Generation, FirstSeenUtc = now },
+            (_, existing) =>
+            {
+                if (existing.Generation != item.Generation)
+                {
+                    existing.Generation = item.Generation;
+                    existing.FirstSeenUtc = now;
+                    existing.LastStamp = null;
+                    existing.StableCount = 0;
+                }
 
-        while (!ct.IsCancellationRequested && DateTime.UtcNow <= deadline)
+                return existing;
+            });
+
+        if (readySignal.Mode == ReadySignalMode.DoneFile)
         {
-            if (!File.Exists(sourcePath))
+            var sourceExists = await StatSourceAsync(sourcePath, settings, ct).ConfigureAwait(false);
+            if (sourceExists is null)
             {
+                _readyStates.TryRemove(sourcePath, out _);
                 _logger.LogDebug(LogText.Get("ReadySourceMissing"), settings.RuleId, sourcePath);
-                return false;
+                return new ReadyCheckResult(ReadyStatus.Missing, default);
             }
 
-            if (readySignal.Mode == ReadySignalMode.DoneFile && !File.Exists(sourcePath + readySignal.DoneFileSuffix))
+            var doneStamp = await StatSourceAsync(sourcePath + readySignal.DoneFileSuffix, settings, ct).ConfigureAwait(false);
+            if (doneStamp is null)
             {
-                await Task.Delay(TimeSpan.FromMilliseconds(readySignal.IntervalMs), ct).ConfigureAwait(false);
-                continue;
+                return ScheduleNextReadyCheckOrTimeout(item, settings, progress, now);
             }
+        }
 
-            long currentLength;
-            DateTime currentLastWriteUtc;
-            try
+        SourceFileStamp current;
+        try
+        {
+            if (ReadyFileInfoProvider is not null)
             {
-                var current = ReadyFileInfoProvider(sourcePath);
-                currentLength = current.Length;
-                currentLastWriteUtc = current.LastWriteUtc;
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                _logger.LogDebug(ex, LogText.Get("ReadySourceInfoFailed"), settings.RuleId, sourcePath);
-                await Task.Delay(TimeSpan.FromMilliseconds(readySignal.IntervalMs), ct).ConfigureAwait(false);
-                continue;
-            }
-
-            if (previousLength == currentLength && previousLastWriteUtc == currentLastWriteUtc)
-            {
-                stableCount++;
+                current = await _ioGuard.RunAsync(
+                    settings.SourceRoot,
+                    () => ReadyFileInfoProvider(sourcePath),
+                    settings.IoTimeoutMs,
+                    ct,
+                    trackHealth: false).ConfigureAwait(false);
             }
             else
             {
-                previousLength = currentLength;
-                previousLastWriteUtc = currentLastWriteUtc;
-                stableCount = 1;
+                var stat = await StatSourceAsync(sourcePath, settings, ct).ConfigureAwait(false);
+                if (stat is null)
+                {
+                    _readyStates.TryRemove(sourcePath, out _);
+                    _logger.LogDebug(LogText.Get("ReadySourceMissing"), settings.RuleId, sourcePath);
+                    return new ReadyCheckResult(ReadyStatus.Missing, default);
+                }
+
+                current = new SourceFileStamp(stat.Value.Length, stat.Value.LastWriteUtc);
             }
-
-            if (stableCount >= readySignal.StableChecks && (!readySignal.RequireReadable || CanOpenForRead(sourcePath, settings)))
-            {
-                return true;
-            }
-
-            await Task.Delay(TimeSpan.FromMilliseconds(readySignal.IntervalMs), ct).ConfigureAwait(false);
-        }
-
-        if (!ct.IsCancellationRequested)
-        {
-            _logger.LogWarning(LogText.Get("ReadyTimeout"), settings.RuleId, sourcePath);
-        }
-
-        return false;
-    }
-
-    private static SourceFileStamp ReadReadyFileInfo(string sourcePath)
-    {
-        var info = new FileInfo(sourcePath);
-        return new SourceFileStamp(info.Length, info.LastWriteTimeUtc);
-    }
-
-    private static bool CanOpenForRead(string sourcePath, SyncOptions settings)
-    {
-        try
-        {
-            using var stream = OpenSourceStream(sourcePath, settings);
-            return stream.CanRead;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return false;
+            _logger.LogDebug(ex, LogText.Get("ReadySourceInfoFailed"), settings.RuleId, sourcePath);
+            return ScheduleNextReadyCheckOrTimeout(item, settings, progress, now);
         }
+
+        if (progress.LastStamp is SourceFileStamp prev && prev == current)
+        {
+            progress.StableCount++;
+        }
+        else
+        {
+            progress.LastStamp = current;
+            progress.StableCount = 1;
+        }
+
+        if (progress.StableCount >= readySignal.StableChecks)
+        {
+            _readyStates.TryRemove(sourcePath, out _);
+            return new ReadyCheckResult(ReadyStatus.Ready, current);
+        }
+
+        return ScheduleNextReadyCheckOrTimeout(item, settings, progress, now);
     }
 
-    private async Task<bool> ShouldSkipCopyAsync(string sourcePath, SyncOptions settings, PathMapper mapper, CancellationToken ct)
+    private ReadyCheckResult ScheduleNextReadyCheckOrTimeout(
+        PathWorkItem item,
+        SyncOptions settings,
+        ReadyProgress progress,
+        DateTime now)
     {
-        if (!File.Exists(sourcePath))
+        var readySignal = settings.ReadySignal ?? new ReadySignalOptions();
+        readySignal.ApplyDefaults();
+
+        if ((now - progress.FirstSeenUtc).TotalMilliseconds >= readySignal.TimeoutMs)
         {
-            _logger.LogDebug(LogText.Get("CopySourceMissingBefore"), settings.RuleId, sourcePath);
-            return true;
+            _readyStates.TryRemove(item.SourcePath, out _);
+            _logger.LogWarning(LogText.Get("ReadyTimeout"), settings.RuleId, item.SourcePath);
+            return new ReadyCheckResult(ReadyStatus.TimedOut, default);
         }
 
-        var info = new FileInfo(sourcePath);
+        _scheduler.RequestAfter(
+            item,
+            TimeSpan.FromMilliseconds(readySignal.IntervalMs),
+            _stopToken);
+        return new ReadyCheckResult(ReadyStatus.Pending, default);
+    }
 
-        if (FileProcessingRules.IsEventEnabled(FileChangeKind.Deleted, settings) &&
-            Fingerprints.TryGetValue(sourcePath, out var fingerprint) &&
-            fingerprint.Length == info.Length &&
-            fingerprint.LastWriteUtc == info.LastWriteTimeUtc)
-        {
-            if (!IsTargetSetSatisfied(sourcePath, settings, mapper, info, requireCurrentMetadata: false))
-            {
-                return false;
-            }
+    private async Task<FsStamp?> StatSourceAsync(string path, SyncOptions settings, CancellationToken ct) =>
+        await _ioGuard.RunAsync(settings.SourceRoot, () => _fs.Stat(path), settings.IoTimeoutMs, ct, trackHealth: false).ConfigureAwait(false);
 
-            if (settings.ComparisonMode == ComparisonMode.Hash && fingerprint.Hash is string existingHash)
-            {
-                var currentHash = await FileHashProvider(sourcePath, settings, ct).ConfigureAwait(false);
-                if (currentHash is not null && string.Equals(existingHash, currentHash, StringComparison.OrdinalIgnoreCase))
-                {
-                    _logger.LogDebug(LogText.Get("DuplicateHashSkipped"), settings.RuleId, sourcePath);
-                    return true;
-                }
-            }
-        }
-
+    private async Task<bool> ShouldSkipCopyAsync(
+        string sourcePath,
+        SourceFileStamp sourceStamp,
+        SyncOptions settings,
+        PathMapper mapper,
+        CancellationToken ct)
+    {
         if (!settings.OverwriteExisting &&
-            settings.ComparisonMode == ComparisonMode.LengthAndTimestamp &&
-            IsTargetSetSatisfied(sourcePath, settings, mapper, info, requireCurrentMetadata: true))
+            await IsTargetSetSatisfiedAsync(sourcePath, sourceStamp, settings, mapper, requireCurrentMetadata: true, ct).ConfigureAwait(false))
         {
             _logger.LogDebug(LogText.Get("DestinationCurrentSkipped"), settings.RuleId, sourcePath);
             return true;
@@ -506,7 +664,13 @@ internal sealed class FileTransferCoordinator : IDisposable
         return false;
     }
 
-    private bool IsTargetSetSatisfied(string sourcePath, SyncOptions settings, PathMapper mapper, FileInfo sourceInfo, bool requireCurrentMetadata)
+    private async Task<bool> IsTargetSetSatisfiedAsync(
+        string sourcePath,
+        SourceFileStamp sourceStamp,
+        SyncOptions settings,
+        PathMapper mapper,
+        bool requireCurrentMetadata,
+        CancellationToken ct)
     {
         var anyExists = false;
         var hasAttemptableTarget = false;
@@ -515,21 +679,33 @@ internal sealed class FileTransferCoordinator : IDisposable
 
         foreach (var targetRoot in settings.TargetRoots)
         {
-            if (!TryGetOrCreateResolvedTargetPath(sourcePath, targetRoot, mapper, out var candidate))
+            var canAttempt = _ioGuard.IsEndpointAvailable(targetRoot, now);
+            hasAttemptableTarget |= canAttempt;
+            if (!canAttempt)
             {
-                return true;
+                continue;
             }
 
-            var canAttempt = _targetHealthRegistry.CanAttempt(targetRoot, now);
-            hasAttemptableTarget |= canAttempt;
-
-            if (!File.Exists(candidate))
+            FsStamp? destStamp;
+            try
             {
-                if (canAttempt)
+                var candidate = await ResolveCopyTargetAsync(sourcePath, targetRoot, mapper, settings, ct).ConfigureAwait(false);
+                if (candidate is null)
                 {
-                    missingAttemptableTarget = true;
+                    return true;
                 }
 
+                destStamp = await _ioGuard.RunAsync(targetRoot, () => _fs.Stat(candidate), settings.IoTimeoutMs, ct, trackHealth: true).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is EndpointUnavailableException or IoTimeoutException or IOException or UnauthorizedAccessException)
+            {
+                missingAttemptableTarget = true;
+                continue;
+            }
+
+            if (destStamp is null)
+            {
+                missingAttemptableTarget = true;
                 continue;
             }
 
@@ -539,13 +715,12 @@ internal sealed class FileTransferCoordinator : IDisposable
                 continue;
             }
 
-            var destInfo = new FileInfo(candidate);
-            var current = destInfo.Length == sourceInfo.Length && destInfo.LastWriteTimeUtc >= sourceInfo.LastWriteTimeUtc;
+            var current = destStamp.Value.Length == sourceStamp.Length && destStamp.Value.LastWriteUtc >= sourceStamp.LastWriteUtc;
             if (current)
             {
                 anyExists = true;
             }
-            else if (canAttempt)
+            else
             {
                 missingAttemptableTarget = true;
             }
@@ -556,536 +731,557 @@ internal sealed class FileTransferCoordinator : IDisposable
             : hasAttemptableTarget && !missingAttemptableTarget;
     }
 
-    private async Task TransferToConfiguredTargetsAsync(PathWorkItem item, SourceFileStamp sourceStamp, SyncOptions settings, PathMapper mapper, CancellationToken ct)
+    private async Task TransferOnceAsync(
+        PathWorkItem item,
+        SourceFileStamp sourceStamp,
+        SyncOptions settings,
+        PathMapper mapper,
+        CancellationToken ct)
     {
         var sourcePath = item.SourcePath;
-        var deadline = DateTime.UtcNow.AddMilliseconds(Math.Max(1000, settings.OperationTimeoutMs));
-        var delayMs = Math.Max(50, settings.InitialRetryDelayMs);
-        var completedTargets = new HashSet<string>(PathKeyComparer.Comparer);
+        var attemptState = _copyAttempts.AddOrUpdate(
+            sourcePath,
+            _ => new CopyAttemptState { Generation = item.Generation, Stamp = sourceStamp },
+            (_, existing) =>
+            {
+                if (existing.Generation != item.Generation || existing.Stamp != sourceStamp)
+                {
+                    existing.Generation = item.Generation;
+                    existing.Stamp = sourceStamp;
+                    existing.Attempts = 0;
+                    existing.CompletedTargets.Clear();
+                }
 
-        while (!ct.IsCancellationRequested && DateTime.UtcNow < deadline)
+                return existing;
+            });
+
+        if (!await SourceStillMatchesAsync(sourcePath, sourceStamp, settings, ct).ConfigureAwait(false))
+        {
+            _copyAttempts.TryRemove(sourcePath, out _);
+            _scheduler.MarkSourceChangedDetected(sourcePath, item.Generation, null, "SourceChanged");
+            return;
+        }
+
+        // If all required targets were already copied in an earlier attempt (e.g., retrying source delete),
+        // proceed directly to source deletion without re-copying.
+        if (ShouldFinishAfterTarget(settings, attemptState.CompletedTargets))
+        {
+            await HandlePostTransferSourceDeleteAsync(item, settings, sourceStamp, attemptState, ct).ConfigureAwait(false);
+            return;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var remainingTargets = settings.TargetRoots
+            .Where(root => !attemptState.CompletedTargets.Contains(root))
+            .ToArray();
+
+        var availableTargets = remainingTargets
+            .Where(root => _ioGuard.IsEndpointAvailable(root, now))
+            .ToArray();
+
+        if (availableTargets.Length == 0)
+        {
+            _logger.LogWarning(LogText.Get("AllTargetsUnhealthy"), settings.RuleId);
+            ScheduleCopyRetryOrPark(item, settings, attemptState, remainingTargets);
+            return;
+        }
+
+        var hadUnfinishedTarget = remainingTargets.Length > availableTargets.Length;
+
+        foreach (var targetRoot in availableTargets)
         {
             ct.ThrowIfCancellationRequested();
 
+            string? destPath;
             try
             {
-                if (!SourceStillMatches(sourcePath, sourceStamp))
-                {
-                    _scheduler.MarkSourceChangedDetected(sourcePath, item.Generation, null, "SourceChanged");
-                    return;
-                }
+                destPath = await ResolveCopyTargetAsync(sourcePath, targetRoot, mapper, settings, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogDebug(ex, "Could not read source metadata for {SourcePath}.", sourcePath);
+                ScheduleCopyRetryOrPark(item, settings, attemptState, remainingTargets);
+                return;
+            }
 
-                var sourceInfo = new FileInfo(sourcePath);
-                var targetRoots = SelectCandidateTargetRoots(settings, completedTargets).ToArray();
-                if (targetRoots.Length == 0)
+            if (destPath is null)
+            {
+                _logger.LogDebug(LogText.Get("TransferIgnoredByMapping"), settings.RuleId, sourcePath);
+                _copyAttempts.TryRemove(sourcePath, out _);
+                return;
+            }
+
+            if (InFlightMutations.ContainsKey(destPath))
+            {
+                hadUnfinishedTarget = true;
+                continue;
+            }
+
+            if (!settings.OverwriteExisting)
+            {
+                FsStamp? existingDest;
+                try
                 {
-                    _logger.LogError(LogText.Get("AllTargetsUnhealthy"), settings.RuleId);
-                    await DelayUntilTargetCanBeAttemptedAsync(settings, ct).ConfigureAwait(false);
+                    existingDest = await _ioGuard.RunAsync(targetRoot, () => _fs.Stat(destPath), settings.IoTimeoutMs, ct, trackHealth: true).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is EndpointUnavailableException or IoTimeoutException or IOException or UnauthorizedAccessException)
+                {
+                    hadUnfinishedTarget = true;
                     continue;
                 }
 
-                foreach (var targetRoot in targetRoots)
+                if (existingDest is not null)
                 {
-                    if (!TryGetOrCreateResolvedTargetPath(sourcePath, targetRoot, mapper, out var destPath))
+                    var matches = existingDest.Value.Length == sourceStamp.Length &&
+                                  existingDest.Value.LastWriteUtc >= sourceStamp.LastWriteUtc;
+                    await AfterExistingTargetComparisonAsync(item, targetRoot, matches).ConfigureAwait(false);
+                    _logger.LogInformation(LogText.Get("KeepExisting"), settings.RuleId, destPath);
+                    if (matches)
                     {
-                        _logger.LogDebug(LogText.Get("TransferIgnoredByMapping"), settings.RuleId, sourcePath);
+                        attemptState.CompletedTargets.Add(targetRoot);
+                    }
+
+                    if (ShouldFinishAfterTarget(settings, attemptState.CompletedTargets))
+                    {
+                        await HandlePostTransferSourceDeleteAsync(item, settings, sourceStamp, attemptState, ct).ConfigureAwait(false);
                         return;
                     }
 
-                    if (!settings.OverwriteExisting && File.Exists(destPath))
-                    {
-                        var existingMatch = await ExistingTargetMatchesAsync(sourceInfo, destPath, settings, ct).ConfigureAwait(false);
-                        await AfterExistingTargetComparisonAsync(item, targetRoot, existingMatch.Matches).ConfigureAwait(false);
-                        _logger.LogInformation(LogText.Get("KeepExisting"), settings.RuleId, destPath);
-                        if (existingMatch.Matches)
-                        {
-                            completedTargets.Add(targetRoot);
-                            _scheduler.RecordCommittedStamp(sourcePath, item.Generation, sourceStamp);
-                        }
-                        if (ShouldFinishAfterTarget(settings, completedTargets))
-                        {
-                            await DeleteSourceAfterSuccessfulTransferAsync(
-                                item,
-                                settings,
-                                new SourceFileStamp(sourceInfo.Length, sourceInfo.LastWriteTimeUtc),
-                                existingMatch.ContentHash,
-                                completedTargets,
-                                ct).ConfigureAwait(false);
-                            return;
-                        }
+                    continue;
+                }
+            }
 
-                        continue;
+            string? stagingPath = null;
+            try
+            {
+                var destDir = Path.GetDirectoryName(destPath);
+                if (!string.IsNullOrWhiteSpace(destDir))
+                {
+                    await _ioGuard.RunAsync(targetRoot, () => _fs.CreateDirectory(destDir), settings.IoTimeoutMs, ct, trackHealth: true).ConfigureAwait(false);
+                }
+
+                var candidateStagingPath = PathHelper.BuildStagingPath(destPath);
+                var staged = await _stagingFileCopier.CopyAsync(sourcePath, sourceStamp, candidateStagingPath, settings, ct).ConfigureAwait(false);
+                stagingPath = candidateStagingPath;
+
+                if (!await SourceStillMatchesAsync(sourcePath, staged.SourceStamp, settings, ct).ConfigureAwait(false))
+                {
+                    _scheduler.MarkSourceChangedDetected(sourcePath, item.Generation, null, "SourceChanged");
+                    _copyAttempts.TryRemove(sourcePath, out _);
+                    return;
+                }
+
+                await BeforeCommitAsync(item, stagingPath).ConfigureAwait(false);
+                if (!_scheduler.IsCurrent(sourcePath, item.Generation, DesiredSourceState.Present))
+                {
+                    _copyAttempts.TryRemove(sourcePath, out _);
+                    return;
+                }
+
+                await _ioGuard.RunAsync(targetRoot, () => MutatePath(destPath, ct, () =>
+                {
+                    if (!_scheduler.IsCurrent(sourcePath, item.Generation, DesiredSourceState.Present))
+                    {
+                        throw new OperationCanceledException(ct);
                     }
 
                     try
                     {
-                        var destDir = Path.GetDirectoryName(destPath);
-                        if (!string.IsNullOrWhiteSpace(destDir))
-                        {
-                            Directory.CreateDirectory(destDir);
-                        }
-
-                        var stagingPath = PathHelper.BuildStagingPath(destPath);
-                        var staged = await _stagingFileCopier.CopyAsync(sourcePath, sourceStamp, stagingPath, settings, ct).ConfigureAwait(false);
-                        if (!SourceStillMatches(sourcePath, staged.SourceStamp) ||
-                            (settings.ComparisonMode == ComparisonMode.Hash && !HashesMatch(staged.ContentHash, await FileHashProvider(sourcePath, settings, ct).ConfigureAwait(false))))
-                        {
-                            _scheduler.MarkSourceChangedDetected(sourcePath, item.Generation, null, "SourceChanged");
-                            TryDeleteStagingFile(stagingPath);
-                            return;
-                        }
-
-                        await BeforeCommitAsync(item, stagingPath).ConfigureAwait(false);
-                        if (!_scheduler.IsCurrent(sourcePath, item.Generation, DesiredSourceState.Present))
-                        {
-                            TryDeleteStagingFile(stagingPath);
-                            return;
-                        }
-
-                        File.Move(stagingPath, destPath, overwrite: true);
-                        var fingerprint = new FileTransferFingerprint(staged.SourceStamp.Length, staged.SourceStamp.LastWriteUtc, staged.ContentHash);
-                        _scheduler.RecordCommittedStamp(sourcePath, item.Generation, staged.SourceStamp);
-
-                        _targetHealthRegistry.RecordSuccess(targetRoot, LogText.Get("CopySucceededHealthReason"));
-                        _copiedCounter.Add(1);
-
-                        if (FileProcessingRules.IsEventEnabled(FileChangeKind.Deleted, settings))
-                        {
-                            Fingerprints[sourcePath] = fingerprint;
-                        }
-
-                        completedTargets.Add(targetRoot);
-                        _logger.LogInformation(LogText.Get("CopySucceeded"), settings.RuleId, sourcePath, destPath);
-
-                        if (ShouldFinishAfterTarget(settings, completedTargets))
-                        {
-                            await DeleteSourceAfterSuccessfulTransferAsync(item, settings, staged.SourceStamp, staged.ContentHash, completedTargets, ct).ConfigureAwait(false);
-                            return;
-                        }
+                        _fs.Move(candidateStagingPath, destPath, settings.OverwriteExisting);
+                        _tmpRegistry.Unregister(candidateStagingPath);
                     }
-                    catch (FileNotFoundException)
+                    catch (IOException) when (!settings.OverwriteExisting && _fs.Stat(destPath) is not null)
                     {
-                        _logger.LogWarning(LogText.Get("SourceNotFound"), settings.RuleId, sourcePath);
-                        return;
+                        throw new DestinationAlreadyExistsException();
                     }
-                    catch (DirectoryNotFoundException)
-                    {
-                        _logger.LogWarning(LogText.Get("TargetDirectoryMissing"), settings.RuleId, targetRoot);
-                        _targetHealthRegistry.RecordFailure(
-                            targetRoot,
-                            DateTimeOffset.UtcNow,
-                            settings.InitialRetryDelayMs,
-                            settings.MaxRetryDelayMs,
-                            LogText.Get("DirectoryNotFoundReason"));
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        throw;
-                    }
-                    catch (SourceChangedException)
-                    {
-                        _scheduler.MarkSourceChangedDetected(sourcePath, item.Generation, null, "SourceChanged");
-                        return;
-                    }
-                    catch (IOException ex) when (!ct.IsCancellationRequested)
-                    {
-                        _logger.LogDebug(ex, LogText.Get("TargetWriteIoTransient"), settings.RuleId, destPath);
-                        _targetHealthRegistry.RecordFailure(
-                            targetRoot,
-                            DateTimeOffset.UtcNow,
-                            settings.InitialRetryDelayMs,
-                            settings.MaxRetryDelayMs,
-                            LogText.Get("WriteIoErrorReason"));
-                    }
-                    catch (UnauthorizedAccessException ex) when (!ct.IsCancellationRequested)
-                    {
-                        _logger.LogDebug(ex, LogText.Get("TargetWriteAccessDenied"), settings.RuleId, destPath);
-                        _targetHealthRegistry.RecordFailure(
-                            targetRoot,
-                            DateTimeOffset.UtcNow,
-                            settings.InitialRetryDelayMs,
-                            settings.MaxRetryDelayMs,
-                            LogText.Get("WriteAccessDeniedReason"));
-                    }
+                }), settings.IoTimeoutMs, ct, trackHealth: true).ConfigureAwait(false);
+                stagingPath = null;
+
+                var fingerprint = new FileTransferFingerprint(staged.SourceStamp.Length, staged.SourceStamp.LastWriteUtc);
+                _targetHealthRegistry.RecordSuccess(targetRoot, LogText.Get("CopySucceededHealthReason"));
+                _copiedCounter.Add(1);
+
+                if (FileProcessingRules.IsEventEnabled(FileChangeKind.Deleted, settings))
+                {
+                    Fingerprints[sourcePath] = fingerprint;
+                }
+
+                attemptState.CompletedTargets.Add(targetRoot);
+                _logger.LogInformation(LogText.Get("CopySucceeded"), settings.RuleId, sourcePath, destPath);
+
+                if (ShouldFinishAfterTarget(settings, attemptState.CompletedTargets))
+                {
+                    await HandlePostTransferSourceDeleteAsync(item, settings, staged.SourceStamp, attemptState, ct).ConfigureAwait(false);
+                    return;
                 }
             }
-            catch (OperationCanceledException)
+            catch (FileNotFoundException)
             {
-                throw;
+                _logger.LogWarning(LogText.Get("SourceNotFound"), settings.RuleId, sourcePath);
+                _copyAttempts.TryRemove(sourcePath, out _);
+                return;
             }
-            catch (Exception ex)
+            catch (SourceChangedException)
             {
-                _logger.LogError(ex, LogText.Get("CopyUnhandledError"), settings.RuleId, sourcePath);
-                throw;
+                _scheduler.MarkSourceChangedDetected(sourcePath, item.Generation, null, "SourceChanged");
+                _copyAttempts.TryRemove(sourcePath, out _);
+                return;
             }
-
-            await Task.Delay(TimeSpan.FromMilliseconds(delayMs), ct).ConfigureAwait(false);
-            delayMs = Math.Min(settings.MaxRetryDelayMs, delayMs * 2);
-        }
-
-        if (!ct.IsCancellationRequested)
-        {
-            _logger.LogWarning(LogText.Get("CopyTimeout"), settings.RuleId, sourcePath);
-        }
-    }
-
-    private static bool SourceStillMatches(string path, SourceFileStamp stamp)
-    {
-        try
-        {
-            var info = new FileInfo(path);
-            return info.Exists && info.Length == stamp.Length && info.LastWriteTimeUtc == stamp.LastWriteUtc;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return false;
-        }
-    }
-
-    private IEnumerable<string> SelectCandidateTargetRoots(SyncOptions settings, HashSet<string> completedTargets)
-    {
-        foreach (var targetRoot in settings.TargetRoots)
-        {
-            if (completedTargets.Contains(targetRoot))
+            catch (DestinationAlreadyExistsException)
             {
-                continue;
+                _logger.LogInformation(LogText.Get("KeepExisting"), settings.RuleId, destPath);
             }
-
-            if (!_targetHealthRegistry.CanAttempt(targetRoot, DateTimeOffset.UtcNow))
+            catch (EndpointUnavailableException)
             {
-                _logger.LogDebug(LogText.Get("SkipUnhealthyTarget"), settings.RuleId, targetRoot);
-                continue;
+                hadUnfinishedTarget = true;
             }
-
-            yield return targetRoot;
+            catch (IoTimeoutException)
+            {
+                hadUnfinishedTarget = true;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                _logger.LogWarning(LogText.Get("TargetDirectoryMissing"), settings.RuleId, targetRoot);
+                _targetHealthRegistry.RecordFailure(
+                    targetRoot,
+                    DateTimeOffset.UtcNow,
+                    settings.InitialRetryDelayMs,
+                    settings.MaxRetryDelayMs,
+                    LogText.Get("DirectoryNotFoundReason"));
+                hadUnfinishedTarget = true;
+            }
+            catch (IOException ex) when (!ct.IsCancellationRequested)
+            {
+                _logger.LogDebug(ex, LogText.Get("TargetWriteIoTransient"), settings.RuleId, destPath);
+                _targetHealthRegistry.RecordFailure(
+                    targetRoot,
+                    DateTimeOffset.UtcNow,
+                    settings.InitialRetryDelayMs,
+                    settings.MaxRetryDelayMs,
+                    LogText.Get("WriteIoErrorReason"));
+                hadUnfinishedTarget = true;
+            }
+            catch (UnauthorizedAccessException ex) when (!ct.IsCancellationRequested)
+            {
+                _logger.LogDebug(ex, LogText.Get("TargetWriteAccessDenied"), settings.RuleId, destPath);
+                _targetHealthRegistry.RecordFailure(
+                    targetRoot,
+                    DateTimeOffset.UtcNow,
+                    settings.InitialRetryDelayMs,
+                    settings.MaxRetryDelayMs,
+                    LogText.Get("WriteAccessDeniedReason"));
+                hadUnfinishedTarget = true;
+            }
+            finally
+            {
+                if (stagingPath is not null)
+                {
+                    await TryDeleteStagingFileAsync(stagingPath, targetRoot, settings).ConfigureAwait(false);
+                }
+            }
         }
-    }
 
-    private bool ShouldFinishAfterTarget(SyncOptions settings, HashSet<string> completedTargets)
-    {
-        if (settings.TargetMode == TargetMode.FirstAvailable)
+        if (hadUnfinishedTarget && !ShouldFinishAfterTarget(settings, attemptState.CompletedTargets))
         {
-            return completedTargets.Count > 0;
+            var pendingTargets = settings.TargetRoots
+                .Where(root => !attemptState.CompletedTargets.Contains(root))
+                .ToArray();
+            ScheduleCopyRetryOrPark(item, settings, attemptState, pendingTargets);
         }
-
-        return settings.TargetRoots.All(completedTargets.Contains);
-    }
-
-    private async Task DelayUntilTargetCanBeAttemptedAsync(SyncOptions settings, CancellationToken ct)
-    {
-        var now = DateTimeOffset.UtcNow;
-        var nextAttempt = _targetHealthRegistry.GetNextAttemptUtc(settings.TargetRoots, now);
-        var delay = nextAttempt is null
-            ? Math.Max(50, settings.MaxRetryDelayMs)
-            : Math.Max(50, Math.Min(
-                settings.MaxRetryDelayMs,
-                (int)Math.Ceiling((nextAttempt.Value - now).TotalMilliseconds)));
-
-        await Task.Delay(TimeSpan.FromMilliseconds(delay), ct).ConfigureAwait(false);
-    }
-
-    private async Task<ExistingTargetMatchResult> ExistingTargetMatchesAsync(
-        FileInfo sourceInfo,
-        string destPath,
-        SyncOptions settings,
-        CancellationToken ct)
-    {
-        var destination = new FileInfo(destPath);
-        if (!destination.Exists || destination.Length != sourceInfo.Length)
+        else
         {
-            return default;
+            _copyAttempts.TryRemove(sourcePath, out _);
         }
-
-        if (settings.ComparisonMode == ComparisonMode.LengthAndTimestamp)
-        {
-            return new ExistingTargetMatchResult(
-                destination.LastWriteTimeUtc >= sourceInfo.LastWriteTimeUtc,
-                null);
-        }
-
-        var sourceHash = await FileHashProvider(sourceInfo.FullName, settings, ct).ConfigureAwait(false);
-        var destinationHash = await FileHashProvider(destPath, settings, ct).ConfigureAwait(false);
-        return new ExistingTargetMatchResult(
-            HashesMatch(sourceHash, destinationHash),
-            sourceHash);
     }
 
-    private readonly record struct ExistingTargetMatchResult(bool Matches, string? ContentHash);
-
-    private async Task DeleteSourceAfterSuccessfulTransferAsync(
+    private async Task HandlePostTransferSourceDeleteAsync(
         PathWorkItem item,
         SyncOptions settings,
         SourceFileStamp copiedStamp,
-        string? copiedHash,
-        HashSet<string> completedTargets,
+        CopyAttemptState attemptState,
         CancellationToken ct)
     {
         if (!settings.DeleteSourceAfterCopy)
         {
+            _copyAttempts.TryRemove(item.SourcePath, out _);
             return;
         }
 
-        var enoughTargets = settings.TargetMode == TargetMode.FirstAvailable
-            ? completedTargets.Count > 0
-            : settings.TargetRoots.All(completedTargets.Contains);
+        var enoughTargets = ShouldFinishAfterTarget(settings, attemptState.CompletedTargets);
         if (!enoughTargets)
         {
             return;
         }
 
+        var deletedOrDone = await TryDeleteSourceOnceAsync(item, settings, copiedStamp, ct).ConfigureAwait(false);
+        if (deletedOrDone)
+        {
+            _copyAttempts.TryRemove(item.SourcePath, out _);
+        }
+        else
+        {
+            ScheduleCopyRetryOrPark(item, settings, attemptState, Array.Empty<string>());
+        }
+    }
+
+    private async Task<bool> TryDeleteSourceOnceAsync(
+        PathWorkItem item,
+        SyncOptions settings,
+        SourceFileStamp copiedStamp,
+        CancellationToken ct)
+    {
+        var sourcePath = item.SourcePath;
         try
         {
-            await DeleteSourceAfterCopyWithRetryAsync(item, settings, copiedStamp, copiedHash, ct).ConfigureAwait(false);
+            if (!_scheduler.IsCurrent(sourcePath, item.Generation, DesiredSourceState.Present) ||
+                !await SourceStillMatchesAsync(sourcePath, copiedStamp, settings, ct).ConfigureAwait(false))
+            {
+                _scheduler.MarkSourceChangedDetected(sourcePath, item.Generation, null, "SourceChanged");
+                return true;
+            }
+
+            await BeforeSourceDeleteAsync(item, sourcePath).ConfigureAwait(false);
+            if (!_scheduler.IsCurrent(sourcePath, item.Generation, DesiredSourceState.Present) ||
+                !await SourceStillMatchesAsync(sourcePath, copiedStamp, settings, ct).ConfigureAwait(false))
+            {
+                _scheduler.MarkSourceChangedDetected(sourcePath, item.Generation, null, "SourceChanged");
+                return true;
+            }
+
+            var deleted = await _ioGuard.RunAsync(settings.SourceRoot, () =>
+            {
+                var removed = false;
+                MutatePath(sourcePath, ct, () =>
+                {
+                    var current = _fs.Stat(sourcePath);
+                    if (current is not null && current.Value.Length == copiedStamp.Length &&
+                        current.Value.LastWriteUtc == copiedStamp.LastWriteUtc &&
+                        _scheduler.IsCurrent(sourcePath, item.Generation, DesiredSourceState.Present))
+                    {
+                        _fs.Delete(sourcePath);
+                        removed = true;
+                    }
+                });
+                return removed;
+            }, settings.IoTimeoutMs, ct, trackHealth: false).ConfigureAwait(false);
+            if (!deleted)
+            {
+                _scheduler.MarkSourceChangedDetected(sourcePath, item.Generation, null, "SourceChanged");
+                return true;
+            }
+            _resolvedTargets.RemoveSource(sourcePath, _getSyncOptions().TargetRoots);
+            _logger.LogInformation(LogText.Get("SourceDeleted"), sourcePath);
+            return true;
+        }
+        catch (FileNotFoundException)
+        {
+            _resolvedTargets.RemoveSource(sourcePath, _getSyncOptions().TargetRoots);
+            return true;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            _resolvedTargets.RemoveSource(sourcePath, _getSyncOptions().TargetRoots);
+            return true;
         }
         catch (OperationCanceledException)
         {
+            throw;
+        }
+        catch (IOException ex) when (!ct.IsCancellationRequested)
+        {
+            _logger.LogDebug(ex, LogText.Get("SourceDeleteIoTransient"), sourcePath);
+            return false;
+        }
+        catch (UnauthorizedAccessException ex) when (!ct.IsCancellationRequested)
+        {
+            _logger.LogDebug(ex, LogText.Get("SourceDeleteAccessDenied"), sourcePath);
+            return false;
+        }
+    }
+
+    private void ScheduleCopyRetryOrPark(
+        PathWorkItem item,
+        SyncOptions settings,
+        CopyAttemptState attemptState,
+        IReadOnlyList<string> pendingTargets)
+    {
+        attemptState.Attempts++;
+        if (attemptState.Attempts >= settings.MaxAttemptsPerPath)
+        {
+            _copyAttempts.TryRemove(item.SourcePath, out _);
+            _logger.LogWarning(
+                "Rule {RuleId}: parked {SourcePath} after {Attempts} failed attempts; reconciliation will retry when targets recover.",
+                settings.RuleId,
+                item.SourcePath,
+                attemptState.Attempts);
             return;
         }
-        catch (Exception ex)
+
+        var now = DateTimeOffset.UtcNow;
+        long delayMs = ComputeBackoffDelayMs(settings, attemptState.Attempts);
+
+        if (pendingTargets.Count > 0 && pendingTargets.All(t => !_ioGuard.IsEndpointAvailable(t, now)))
         {
-            _logger.LogError(ex, LogText.Get("SourceDeleteFailed"), settings.RuleId, item.SourcePath);
-        }
-    }
-
-    private async Task DeleteSourceAfterCopyWithRetryAsync(PathWorkItem item, SyncOptions settings, SourceFileStamp copiedStamp, string? copiedHash, CancellationToken ct)
-    {
-        var sourcePath = item.SourcePath;
-        var deadline = DateTime.UtcNow.AddMilliseconds(Math.Max(1000, settings.OperationTimeoutMs));
-        var delayMs = Math.Max(50, settings.InitialRetryDelayMs);
-
-        while (!ct.IsCancellationRequested && DateTime.UtcNow < deadline)
-        {
-            ct.ThrowIfCancellationRequested();
-
-            try
+            var nextAttempt = _targetHealthRegistry.GetNextAttemptUtc(pendingTargets, now);
+            if (nextAttempt is not null)
             {
-                if (!_scheduler.IsCurrent(sourcePath, item.Generation, DesiredSourceState.Present) || !SourceStillMatches(sourcePath, copiedStamp))
-                {
-                    _scheduler.MarkSourceChangedDetected(sourcePath, item.Generation, null, "SourceChanged");
-                    return;
-                }
-
-                if (settings.ComparisonMode == ComparisonMode.Hash && !HashesMatch(copiedHash, await FileHashProvider(sourcePath, settings, ct).ConfigureAwait(false)))
-                {
-                    _scheduler.MarkSourceChangedDetected(sourcePath, item.Generation, null, "SourceChanged");
-                    return;
-                }
-
-                await BeforeSourceDeleteAsync(item, sourcePath).ConfigureAwait(false);
-                if (!_scheduler.IsCurrent(sourcePath, item.Generation, DesiredSourceState.Present) || !SourceStillMatches(sourcePath, copiedStamp))
-                {
-                    _scheduler.MarkSourceChangedDetected(sourcePath, item.Generation, null, "SourceChanged");
-                    return;
-                }
-
-                File.Delete(sourcePath);
-                _resolvedTargets.RemoveSource(sourcePath, _getSyncOptions().TargetRoots);
-                _logger.LogInformation(LogText.Get("SourceDeleted"), sourcePath);
-                return;
+                var untilNext = (long)Math.Ceiling((nextAttempt.Value - now).TotalMilliseconds);
+                delayMs = Math.Clamp(untilNext, Math.Max(20, settings.InitialRetryDelayMs), Math.Max(settings.InitialRetryDelayMs, settings.MaxRetryDelayMs));
             }
-            catch (FileNotFoundException)
-            {
-                _resolvedTargets.RemoveSource(sourcePath, _getSyncOptions().TargetRoots);
-                return;
-            }
-            catch (DirectoryNotFoundException)
-            {
-                _resolvedTargets.RemoveSource(sourcePath, _getSyncOptions().TargetRoots);
-                return;
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (IOException ex) when (!ct.IsCancellationRequested)
-            {
-                _logger.LogDebug(ex, LogText.Get("SourceDeleteIoTransient"), sourcePath);
-            }
-            catch (UnauthorizedAccessException ex) when (!ct.IsCancellationRequested)
-            {
-                _logger.LogDebug(ex, LogText.Get("SourceDeleteAccessDenied"), sourcePath);
-            }
-
-            await Task.Delay(TimeSpan.FromMilliseconds(delayMs), ct).ConfigureAwait(false);
-            delayMs = Math.Min(settings.MaxRetryDelayMs, delayMs * 2);
         }
 
-        if (!ct.IsCancellationRequested)
-        {
-            _logger.LogWarning(LogText.Get("SourceDeleteTimeout"), sourcePath);
-        }
+        _scheduler.RequestAfter(item, TimeSpan.FromMilliseconds(delayMs), _stopToken);
     }
 
-    private static FileStream OpenSourceStream(string path, SyncOptions settings)
+    private static long ComputeBackoffDelayMs(SyncOptions settings, int attempts)
     {
-        return new FileStream(
-            path,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete,
-            settings.CopyBufferSize,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        var initial = Math.Max(20, settings.InitialRetryDelayMs);
+        var max = Math.Max(initial, settings.MaxRetryDelayMs);
+        var shift = Math.Min(Math.Max(0, attempts - 1), 16);
+        return Math.Min(max, initial * (1L << shift));
     }
 
-    private async Task<string?> ComputeFileHashAsync(string path, SyncOptions settings, CancellationToken ct)
+    private async Task<bool> SourceStillMatchesAsync(string path, SourceFileStamp stamp, SyncOptions settings, CancellationToken ct)
     {
-        if (settings.ComparisonMode != ComparisonMode.Hash)
+        var current = await StatSourceAsync(path, settings, ct).ConfigureAwait(false);
+        return current is not null && current.Value.Length == stamp.Length && current.Value.LastWriteUtc == stamp.LastWriteUtc;
+    }
+
+    // Retain ownership until the filesystem call actually returns, including after IoGuard times out.
+    private static void MutatePath(string path, CancellationToken ct, Action mutation)
+    {
+        if (!InFlightMutations.TryAdd(path, 0))
         {
-            return null;
+            throw new EndpointUnavailableException(path, $"A previous mutation of '{path}' is still in progress.");
         }
 
         try
         {
-            await using var stream = new FileStream(
-                path,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete,
-                settings.HashBufferSize,
-                FileOptions.Asynchronous | FileOptions.SequentialScan);
-
-            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            var buffer = ArrayPool<byte>.Shared.Rent(settings.HashBufferSize);
-
-            try
-            {
-                while (true)
-                {
-                    var read = await stream.ReadAsync(buffer, 0, buffer.Length, ct).ConfigureAwait(false);
-                    if (read == 0)
-                    {
-                        break;
-                    }
-
-                    hasher.AppendData(buffer, 0, read);
-                }
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(buffer);
-            }
-
-            return Convert.ToHexString(hasher.GetHashAndReset());
+            ct.ThrowIfCancellationRequested();
+            mutation();
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        finally
         {
-            _logger.LogDebug(ex, LogText.Get("HashFailed"), path);
-            return null;
+            InFlightMutations.TryRemove(path, out _);
         }
     }
 
-    internal static bool HashesMatch(string? left, string? right) =>
-        left is not null &&
-        right is not null &&
-        string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+    private static bool ShouldFinishAfterTarget(SyncOptions settings, HashSet<string> completedTargets) =>
+        settings.TargetMode == TargetMode.FirstAvailable
+            ? completedTargets.Count > 0
+            : settings.TargetRoots.All(completedTargets.Contains);
 
-    private async Task MoveToTrashWithRetryAsync(PathWorkItem item, string destPath, SyncOptions settings, PathMapper mapper, CancellationToken ct)
+    private async Task<bool> MoveToTrashOnceAsync(
+        PathWorkItem item,
+        string targetRoot,
+        string destPath,
+        SyncOptions settings,
+        PathMapper mapper,
+        CancellationToken ct)
     {
         var sourcePath = item.SourcePath;
-        var deadline = DateTime.UtcNow.AddMilliseconds(Math.Max(1000, settings.OperationTimeoutMs));
-        var delayMs = Math.Max(50, settings.InitialRetryDelayMs);
-
-        while (!ct.IsCancellationRequested && DateTime.UtcNow < deadline)
+        try
         {
-            ct.ThrowIfCancellationRequested();
-
-            try
+            if (!await CanContinueAbsentWorkAsync(item, sourcePath, ct).ConfigureAwait(false))
             {
-                if (!CanContinueAbsentWork(item, sourcePath))
+                return true;
+            }
+
+            var destStamp = await _ioGuard.RunAsync(targetRoot, () => _fs.Stat(destPath), settings.IoTimeoutMs, ct, trackHealth: true).ConfigureAwait(false);
+            if (destStamp is null)
+            {
+                _logger.LogDebug(LogText.Get("DestinationAlreadyDeleted"), destPath);
+                if (await CanContinueAbsentWorkAsync(item, sourcePath, ct).ConfigureAwait(false))
                 {
-                    return;
+                    ForgetDeletedTargetState(sourcePath, destPath, settings);
                 }
 
-                if (!File.Exists(destPath))
-                {
-                    _logger.LogDebug(LogText.Get("DestinationAlreadyDeleted"), destPath);
-                    if (CanContinueAbsentWork(item, sourcePath))
-                    {
-                        ForgetDeletedTargetState(sourcePath, destPath, settings);
-                    }
-                    return;
-                }
+                return true;
+            }
 
-                var trashPath = mapper.GetTrashPath(destPath);
-                var trashDir = Path.GetDirectoryName(trashPath);
-                if (!string.IsNullOrEmpty(trashDir))
+            var trashPath = mapper.GetTrashPath(destPath);
+            var trashDir = Path.GetDirectoryName(trashPath);
+            if (!string.IsNullOrEmpty(trashDir))
+            {
+                await _ioGuard.RunAsync(targetRoot, () =>
                 {
-                    Directory.CreateDirectory(trashDir);
+                    _fs.CreateDirectory(trashDir);
                     EnsureTrashAttributes(trashDir);
-                }
+                }, settings.IoTimeoutMs, ct, trackHealth: true).ConfigureAwait(false);
+            }
 
-                var finalTrashPath = PathHelper.GetUniqueFilePath(trashPath);
+            var finalTrashPath = await _ioGuard.RunAsync(targetRoot, () => PathHelper.GetUniqueFilePath(trashPath),
+                settings.IoTimeoutMs, ct, trackHealth: true).ConfigureAwait(false);
 
-                await BeforeTrashMoveAsync(item, destPath).ConfigureAwait(false);
-                if (!CanContinueAbsentWork(item, sourcePath))
+            await BeforeTrashMoveAsync(item, destPath).ConfigureAwait(false);
+            if (!await CanContinueAbsentWorkAsync(item, sourcePath, ct).ConfigureAwait(false))
+            {
+                return true;
+            }
+
+            await _ioGuard.RunAsync(targetRoot, () => MutatePath(destPath, ct, () =>
+            {
+                if (!_scheduler.IsCurrent(sourcePath, item.Generation, DesiredSourceState.Absent))
                 {
-                    return;
+                    throw new OperationCanceledException(ct);
                 }
 
-                File.Move(destPath, finalTrashPath);
+                _fs.Move(destPath, finalTrashPath, overwrite: false);
+            }), settings.IoTimeoutMs, ct, trackHealth: true).ConfigureAwait(false);
 
-                await AfterTrashMoveAsync(item, finalTrashPath).ConfigureAwait(false);
-                if (!CanContinueAbsentWork(item, sourcePath))
-                {
-                    RestoreTrashIfSafe(finalTrashPath, destPath);
-                    return;
-                }
-
-                _deletedCounter.Add(1);
-                ForgetDeletedTargetState(sourcePath, destPath, settings);
-
-                _logger.LogInformation(LogText.Get("MovedToTrash"), destPath, finalTrashPath);
-                return;
-            }
-            catch (FileNotFoundException)
+            await AfterTrashMoveAsync(item, finalTrashPath).ConfigureAwait(false);
+            if (!await CanContinueAbsentWorkAsync(item, sourcePath, ct).ConfigureAwait(false))
             {
-                if (CanContinueAbsentWork(item, sourcePath))
-                {
-                    ForgetDeletedTargetState(sourcePath, destPath, settings);
-                }
-                return;
-            }
-            catch (DirectoryNotFoundException)
-            {
-                if (CanContinueAbsentWork(item, sourcePath))
-                {
-                    ForgetDeletedTargetState(sourcePath, destPath, settings);
-                }
-                return;
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (IOException ex) when (!ct.IsCancellationRequested)
-            {
-                _logger.LogDebug(ex, LogText.Get("TrashMoveIoTransient"), destPath);
-            }
-            catch (UnauthorizedAccessException ex) when (!ct.IsCancellationRequested)
-            {
-                _logger.LogDebug(ex, LogText.Get("TrashMoveAccessDenied"), destPath);
+                await RestoreTrashIfSafeAsync(targetRoot, finalTrashPath, destPath, settings).ConfigureAwait(false);
+                return true;
             }
 
-            await Task.Delay(TimeSpan.FromMilliseconds(delayMs), ct).ConfigureAwait(false);
-            delayMs = Math.Min(settings.MaxRetryDelayMs, delayMs * 2);
+            _deletedCounter.Add(1);
+            ForgetDeletedTargetState(sourcePath, destPath, settings);
+            _logger.LogInformation(LogText.Get("MovedToTrash"), destPath, finalTrashPath);
+            return true;
         }
-
-        if (!ct.IsCancellationRequested)
+        catch (FileNotFoundException)
         {
-            _logger.LogWarning(LogText.Get("TrashMoveTimeout"), destPath);
+            if (await CanContinueAbsentWorkAsync(item, sourcePath, ct).ConfigureAwait(false))
+            {
+                ForgetDeletedTargetState(sourcePath, destPath, settings);
+            }
+
+            return true;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            if (await CanContinueAbsentWorkAsync(item, sourcePath, ct).ConfigureAwait(false))
+            {
+                ForgetDeletedTargetState(sourcePath, destPath, settings);
+            }
+
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is EndpointUnavailableException or IoTimeoutException or IOException or UnauthorizedAccessException)
+        {
+            _logger.LogDebug(ex, LogText.Get("TrashMoveIoTransient"), destPath);
+            return false;
         }
     }
 
-    private void RestoreTrashIfSafe(string trashPath, string destinationPath)
+    private async Task RestoreTrashIfSafeAsync(string targetRoot, string trashPath, string destinationPath, SyncOptions settings)
     {
         try
         {
-            if (!File.Exists(trashPath) || File.Exists(destinationPath))
+            var trashExists = await _ioGuard.RunAsync(targetRoot, () => _fs.Stat(trashPath), settings.IoTimeoutMs, CancellationToken.None, trackHealth: false).ConfigureAwait(false);
+            var destExists = await _ioGuard.RunAsync(targetRoot, () => _fs.Stat(destinationPath), settings.IoTimeoutMs, CancellationToken.None, trackHealth: false).ConfigureAwait(false);
+            if (trashExists is null || destExists is not null)
             {
                 return;
             }
 
-            File.Move(trashPath, destinationPath);
+            await _ioGuard.RunAsync(targetRoot, () => _fs.Move(trashPath, destinationPath, overwrite: false), settings.IoTimeoutMs, CancellationToken.None, trackHealth: false).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -1094,8 +1290,6 @@ internal sealed class FileTransferCoordinator : IDisposable
     }
 
     private void RemoveResolvedTargetPath(string sourcePath, string? targetRoot) => _resolvedTargets.Remove(sourcePath, targetRoot);
-
-    private void RemoveResolvedTargetRoots(string sourcePath) => _resolvedTargets.RemoveSource(sourcePath, _getSyncOptions().TargetRoots);
 
     private void ForgetDeletedTargetState(string sourcePath, string destPath, SyncOptions settings)
     {
@@ -1134,6 +1328,23 @@ internal sealed class FileTransferCoordinator : IDisposable
         return success;
     }
 
+    private async Task<string?> ResolveCopyTargetAsync(
+        string sourcePath, string targetRoot, PathMapper mapper, SyncOptions settings, CancellationToken ct)
+    {
+        var creationUtc = mapper.HasDynamicTemplates
+            ? await _ioGuard.RunAsync(settings.SourceRoot, () => ResolvedTargetPathCache.GetSourceCreationUtc(sourcePath),
+                settings.IoTimeoutMs, ct, trackHealth: false).ConfigureAwait(false)
+            : null;
+        ct.ThrowIfCancellationRequested();
+        if (_resolvedTargets.TryResolve(sourcePath, targetRoot, mapper, creationUtc, out var targetPath))
+        {
+            return targetPath;
+        }
+
+        Fingerprints.TryRemove(sourcePath, out _);
+        return null;
+    }
+
     private string GetResolvedTargetPathForDelete(string sourcePath, string targetRoot, PathMapper mapper)
     {
         var targetPath = _resolvedTargets.ResolveForDelete(sourcePath, targetRoot, mapper);
@@ -1145,19 +1356,22 @@ internal sealed class FileTransferCoordinator : IDisposable
         return targetPath;
     }
 
-    private void TryDeleteStagingFile(string path)
+    private async Task TryDeleteStagingFileAsync(string path, string targetRoot, SyncOptions settings)
     {
         try
         {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-            }
+            await _ioGuard.RunAsync(
+                targetRoot,
+                () => _fs.Delete(path),
+                Math.Min(settings.IoTimeoutMs, 5000),
+                CancellationToken.None,
+                trackHealth: false).ConfigureAwait(false);
+            _tmpRegistry.Unregister(path);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            _tmpRegistry.MarkPendingDelete(path, targetRoot);
             _logger.LogWarning(ex, "Could not delete staging file: {StagingPath}", path);
         }
     }
-
 }

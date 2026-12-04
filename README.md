@@ -11,11 +11,11 @@ Languages: **English** | [日本語](README.ja.md) | [繁體中文](README.zh.md
 - Multiple rules, multiple source roots, and multiple target roots.
 - Target modes: `FirstAvailable` and `AllHealthyTargets`.
 - File readiness modes: `StableSize`, `RenameOnly`, and `DoneFile`.
-- Default verification: `LengthAndTimestamp`; optional stronger `Hash` mode.
+- Verification uses file length and modification time.
 - Per-path Latest-Wins scheduling: repeated events coalesce without dropping the newest version.
 - Reconciliation scan to recover missed watcher events, missing targets, and stale targets.
 - Dynamic path cache using memory LRU + append-only journal/snapshot.
-- `skipInitialScan` now seeds a persistent startup skip journal under `paths.stateDir/<ruleId>/initial-scan-skipped-files.journal` for files that already existed when the service first started. Keep the journal file to preserve the skip list; delete it later if you want those older files to sync.
+- `skipInitialScan` defaults to `true`. The startup scan records source files whose modification time predates startup in the persistent journal at `paths.stateDir/<ruleId>/initial-scan-skipped-files.journal`. Keep the journal to preserve the skip list; delete it to make those files eligible for synchronization.
 - Configurable state and log directories.
 - Localized runtime logs: `auto`, `en`, `ja`, `zh-Hant`.
 - Windows Service and Linux systemd friendly.
@@ -120,7 +120,7 @@ When omitted, FileTransfer uses writable application data locations:
 - Linux/macOS: `$XDG_STATE_HOME/FileTransfer/...` or `~/.local/state/FileTransfer/...`
 
 The startup skip journal is stored under `paths.stateDir/<ruleId>/initial-scan-skipped-files.journal`.
-If you delete that file, previously skipped startup files become eligible for synchronization again.
+Delete the journal to make the recorded paths eligible for synchronization.
 
 ### Runtime log language
 
@@ -141,35 +141,26 @@ Structured fields such as `RuleId`, `RuntimeId`, `SourcePath`, and `TargetPath` 
 | `FirstAvailable` | Copy to the first healthy target only. |
 | `AllHealthyTargets` | Copy to every healthy target. Reconciliation fills recovered targets later. |
 
-`PrimaryAndBackup` was intentionally removed because its success semantics were ambiguous.
-
 ### Readiness modes
 
 | Mode | Use case |
 |---|---|
 | `StableSize` | Default. Waits until file length and last-write time stay stable. |
 | `RenameOnly` | Producer writes a temp file and renames it only after completion. |
-| `DoneFile` | Producer creates a marker file such as `file.csv.done`. |
+| `DoneFile` | Requires a marker such as `file.csv.done` and a stable source file. |
 
-### Verification modes
+### Verification
 
-| Mode | Cost | Notes |
-|---|---:|---|
-| `LengthAndTimestamp` | Low | Default and recommended. |
-| `Hash` | High | Stronger but expensive on NAS/SMB shares. |
+With `LengthAndTimestamp`, reconciliation considers a target current when its length matches the source and its modification time is at least as recent.
 
 ### Delete handling and transient target files
 
-`watchEvents.deleted` only controls whether source-side delete events are observed.
+Delete mirroring requires an active watcher and `watchEvents.deleted: true`. Setting `deleteSourceAfterCopy: true` suppresses delete-event handling.
 `backupDeletedTargetsToTrash` defaults to `false`. With the default, delete events clear runtime delete state and keep existing target files in place. Set it to `true` only when matched target files should be moved under `.trash`.
 
-Target availability is learned only from real copy operations. Failed target writes use exponential backoff; no ACL precheck or health probe file is created.
-
-Copies use a fixed-length source snapshot and validate a unique sibling `.tmp` staging file before atomically committing it. A changed source cancels the old generation; Hash mode also detects same-length content replacement. `OverwriteExisting=false` cannot be combined with `DeleteSourceAfterCopy=true`.
+Copies use a fixed-length source snapshot and validate a unique sibling `.tmp` staging file before atomically committing it. A change in source length or modification time invalidates the old generation. `OverwriteExisting=false` cannot be combined with `DeleteSourceAfterCopy=true`.
 
 ## Windows Service registration
-
-FileTransfer does not ship `.bat` installers. Register the service explicitly so deployment paths are visible and auditable.
 
 PowerShell:
 
@@ -275,8 +266,7 @@ dotnet publish FileTransfer/FileTransfer.csproj -c Release -r linux-x64 -o publi
 - Does not delete arbitrary orphan files from target roots.
 - Does not provide distributed locking across multiple service instances.
 - FileSystemWatcher events are treated as hints; reconciliation is the recovery mechanism.
-- Hash verification can be expensive on large files and network shares.
-- YAML schema version is currently `version: 2`. Breaking changes are documented in [CHANGELOG.md](CHANGELOG.md).
+- YAML schema version is `version: 2`.
 
 ## Project files
 
@@ -285,3 +275,13 @@ dotnet publish FileTransfer/FileTransfer.csproj -c Release -r linux-x64 -o publi
 - [CONTRIBUTING.md](CONTRIBUTING.md)
 - [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+
+## Timeouts, cleanup, and polling
+
+Guarded filesystem operations use `ioTimeoutMs`, `copyStallTimeoutMs`, and the per-endpoint limit `maxAbandonedPerEndpoint`. The limit includes operations that are still running after a timeout. An endpoint in backoff allows one probe operation when the backoff expires.
+
+Transfers, source deletions, moves to `.trash`, and readiness checks schedule retries for a later time. The reconciliation watchdog uses progress updates and `reconcileHardTimeoutMs` to restart stalled scans.
+
+Reconciliation reclaims untracked staging files named `*.<32-hex>.tmp` in the target directories it lists when their age exceeds `tmpMaxAgeMs`. On service stop, FileTransfer attempts to delete tracked staging files within a time limit.
+
+`watcher: auto` uses polling for detected network sources, including Windows UNC paths and network drives and Linux SMB/NFS mounts. Unless `reconciliationIntervalMs` is set, polling-only mode checks every 15 seconds and watcher mode reconciles every 60 seconds.

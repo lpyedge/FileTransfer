@@ -5,18 +5,20 @@ internal sealed class SyncRuleRuntime : IDisposable
     private readonly Counter<long> _copiedCounter;
     private readonly Counter<long> _deletedCounter;
     private readonly Counter<long> _reconcileCounter;
+    private readonly IRemoteFs _fs;
+    private readonly IoGuard _ioGuard;
+    private readonly ActiveTmpRegistry _tmpRegistry;
     private readonly FileTransferCoordinator _transfers;
     private readonly FileWatcherManager _watchers;
     private readonly ReconciliationManager _reconciliation;
-    private readonly StartupInventoryReporter _inventoryReporter;
     private readonly InitialScanSkipStateStore _initialScanSkipStateStore;
-    private readonly StagingFileCleaner _stagingFileCleaner;
-    private readonly HashSet<string> _cleanedTargetRoots = new(PathKeyComparer.Comparer);
 
     private RuntimeState _runtime = RuntimeState.Empty;
     private CancellationToken _stopToken;
     private bool _initialized;
     private bool _disposed;
+    private CancellationTokenSource? _seedCancellation;
+    private Task? _seedTask;
 
     public SyncRuleRuntime(
         ILogger logger,
@@ -26,7 +28,8 @@ internal sealed class SyncRuleRuntime : IDisposable
         Counter<long> reconcileCounter,
         ResolvedTargetPathStateStore resolvedTargetPathStateStore,
         InitialScanSkipStateStore initialScanSkipStateStore,
-        SyncOptions initialOptions)
+        SyncOptions initialOptions,
+        IRemoteFs? remoteFs = null)
     {
         _logger = logger;
         _templateRenderer = templateRenderer;
@@ -34,9 +37,11 @@ internal sealed class SyncRuleRuntime : IDisposable
         _deletedCounter = deletedCounter;
         _reconcileCounter = reconcileCounter;
         _initialScanSkipStateStore = initialScanSkipStateStore;
-        _stagingFileCleaner = new StagingFileCleaner(logger);
         _runtime = RuntimeState.Create(initialOptions, logger, templateRenderer);
         HealthRegistry = new TargetHealthRegistry(logger);
+        _fs = remoteFs ?? PhysicalFs.Instance;
+        _ioGuard = new IoGuard(HealthRegistry, () => Current.Options, logger);
+        _tmpRegistry = new ActiveTmpRegistry();
 
         _transfers = new FileTransferCoordinator(
             logger,
@@ -46,30 +51,39 @@ internal sealed class SyncRuleRuntime : IDisposable
             _copiedCounter,
             _deletedCounter,
             resolvedTargetPathStateStore,
-            initialScanSkipStateStore);
+            initialScanSkipStateStore,
+            stagingFileCopier: null,
+            remoteFs: _fs,
+            ioGuard: _ioGuard,
+            tmpRegistry: _tmpRegistry);
 
-        // Lost watcher notifications (buffer overflow / watcher restart) are recovered by an
-        // immediate full reconciliation pass instead of waiting for the next interval.
         _watchers = new FileWatcherManager(logger, () => Current.Options, OnChange, OnDelete, reason => _reconciliation?.RequestRun(reason));
 
         _reconciliation = new ReconciliationManager(
             logger,
             () => Current.Options,
             _transfers.TryResolveTargetPath,
-            _transfers.ObserveSourceVersion,
             _transfers.RequestCopy,
             HealthRegistry,
             _initialScanSkipStateStore,
-            () => _reconcileCounter.Add(1));
-
-        _inventoryReporter = new StartupInventoryReporter(logger);
+            () => _reconcileCounter.Add(1),
+            remoteFs: _fs,
+            ioGuard: _ioGuard,
+            tmpRegistry: _tmpRegistry,
+            resolveTargetPathAsync: _transfers.ResolveTargetPathAsync);
     }
 
     public TargetHealthRegistry HealthRegistry { get; }
 
     public FileTransferCoordinator Transfers => _transfers;
 
+    internal ReconciliationManager Reconciliation => _reconciliation;
+
+    internal FileWatcherManager Watchers => _watchers;
+
     public SyncOptions Options => Current.Options;
+
+    internal Task InitialScan => _seedTask ?? Task.CompletedTask;
 
     public bool RequiresRecreate(SyncOptions prepared)
     {
@@ -79,7 +93,7 @@ internal sealed class SyncRuleRuntime : IDisposable
 
     private RuntimeState Current => Volatile.Read(ref _runtime);
 
-    public void Update(SyncOptions prepared, CancellationToken stopToken)
+    public void Update(SyncOptions prepared, CancellationToken stopToken, DateTime startupUtc)
     {
         if (_disposed)
         {
@@ -89,7 +103,13 @@ internal sealed class SyncRuleRuntime : IDisposable
         _stopToken = stopToken;
         var previous = Current;
         var next = RuntimeState.Create(prepared, _logger, _templateRenderer);
+        var isFirstUpdate = !_initialized;
         var resetResolvedTargets = _initialized && previous.PathResolutionChanged(next);
+
+        if (resetResolvedTargets)
+        {
+            _seedCancellation?.Cancel();
+        }
 
         Volatile.Write(ref _runtime, next);
         HealthRegistry.SyncTargets(prepared.TargetRoots);
@@ -99,23 +119,19 @@ internal sealed class SyncRuleRuntime : IDisposable
         {
             _transfers.ClearResolvedTargetRoots();
         }
-        else if (!_initialized)
+        else if (isFirstUpdate && next.PathMapper.HasDynamicTemplates)
         {
             _transfers.RestoreResolvedTargetRoots();
         }
 
-        if (!_initialized && prepared.SkipInitialScan)
+        var pollingOnly = _watchers.Update(prepared);
+        if (isFirstUpdate && prepared.SkipInitialScan)
         {
-            _initialScanSkipStateStore.SeedFromSourceRoot(prepared);
+            _seedCancellation = CancellationTokenSource.CreateLinkedTokenSource(stopToken);
+            _seedTask = SeedInitialScanAsync(prepared, startupUtc, _seedCancellation.Token);
         }
 
-        _watchers.Update(prepared);
-        var newTargetRoots = prepared.TargetRoots.Where(root => _cleanedTargetRoots.Add(root)).ToArray();
-        if (newTargetRoots.Length > 0)
-        {
-            _stagingFileCleaner.Clean(newTargetRoots, prepared.OperationTimeoutMs);
-        }
-        _reconciliation.Configure(prepared, _stopToken);
+        _reconciliation.Configure(prepared, _stopToken, pollingOnly, _seedTask);
         _initialized = true;
 
         _logger.LogInformation(
@@ -123,7 +139,23 @@ internal sealed class SyncRuleRuntime : IDisposable
             prepared.RuleId,
             prepared.SourceRoot,
             prepared.TargetMode);
-        _inventoryReporter.LogIfNeeded(prepared);
+    }
+
+    private async Task SeedInitialScanAsync(SyncOptions settings, DateTime startupUtc, CancellationToken ct)
+    {
+        using var seedToken = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var token = seedToken.Token;
+        try
+        {
+            await _ioGuard.RunAsync(settings.SourceRoot,
+                () => _initialScanSkipStateStore.SeedFromSourceRoot(settings, _fs, token, startupUtc),
+                settings.ReconcileHardTimeoutMs, token, trackHealth: false).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException)
+        {
+            seedToken.Cancel();
+            _logger.LogWarning(ex, "Rule {RuleId}: background initial-scan skip seeding did not complete.", settings.RuleId);
+        }
     }
 
     private void OnChange(FileChangeKind watcherEvent, string path, string? oldPath)
@@ -143,7 +175,7 @@ internal sealed class SyncRuleRuntime : IDisposable
             return;
         }
 
-        if (!FileProcessingRules.ShouldProcess(path, runtime.FileExtensions, _logger))
+        if (!FileProcessingRules.ShouldProcessNameOnly(path, runtime.FileExtensions, _logger))
         {
             return;
         }
@@ -154,19 +186,11 @@ internal sealed class SyncRuleRuntime : IDisposable
             return;
         }
 
-        if (_transfers.TrySkipInitialScan(path, LogText.Get("CopyContext")))
-        {
-            return;
-        }
-
         _transfers.QueueCopy(path, FileProcessingRules.EventLabel(watcherEvent), _stopToken);
     }
 
     private void HandleRename(string newPath, string? oldPath)
     {
-        // A rename represents two independent operations.  In particular, a new
-        // path that is excluded from copying must not prevent the old path from
-        // being considered for mirroring deletion.
         QueueRenamedNewPath(newPath);
 
         if (!string.IsNullOrWhiteSpace(oldPath))
@@ -186,7 +210,7 @@ internal sealed class SyncRuleRuntime : IDisposable
             return;
         }
 
-        if (!FileProcessingRules.ShouldProcess(path, runtime.FileExtensions, _logger))
+        if (!FileProcessingRules.ShouldProcessNameOnly(path, runtime.FileExtensions, _logger))
         {
             return;
         }
@@ -194,11 +218,6 @@ internal sealed class SyncRuleRuntime : IDisposable
         if (runtime.PathMapper.IsExcluded(path))
         {
             _logger.LogDebug(LogText.Get("EventIgnoredByMapping"), settings.RuleId, path);
-            return;
-        }
-
-        if (_transfers.TrySkipInitialScan(path, LogText.Get("CopyContext")))
-        {
             return;
         }
 
@@ -216,7 +235,7 @@ internal sealed class SyncRuleRuntime : IDisposable
             return;
         }
 
-        if (!FileProcessingRules.ShouldProcess(path, runtime.FileExtensions, _logger))
+        if (!FileProcessingRules.ShouldProcessNameOnly(path, runtime.FileExtensions, _logger))
         {
             return;
         }
@@ -224,11 +243,6 @@ internal sealed class SyncRuleRuntime : IDisposable
         if (runtime.PathMapper.IsExcluded(path))
         {
             _logger.LogDebug(LogText.Get("DeleteEventIgnoredByMapping"), settings.RuleId, path);
-            return;
-        }
-
-        if (_transfers.TrySkipInitialScan(path, LogText.Get("DeleteSyncContext")))
-        {
             return;
         }
 
@@ -246,7 +260,7 @@ internal sealed class SyncRuleRuntime : IDisposable
             return;
         }
 
-        if (!FileProcessingRules.ShouldProcess(path, runtime.FileExtensions, _logger))
+        if (!FileProcessingRules.ShouldProcessNameOnly(path, runtime.FileExtensions, _logger))
         {
             return;
         }
@@ -254,11 +268,6 @@ internal sealed class SyncRuleRuntime : IDisposable
         if (runtime.PathMapper.IsExcluded(path))
         {
             _logger.LogDebug(LogText.Get("DeleteEventIgnoredByMapping"), settings.RuleId, path);
-            return;
-        }
-
-        if (_transfers.TrySkipInitialScan(path, LogText.Get("DeleteSyncContext")))
-        {
             return;
         }
 
@@ -273,6 +282,8 @@ internal sealed class SyncRuleRuntime : IDisposable
         }
 
         _disposed = true;
+        _seedCancellation?.Cancel();
+        _seedCancellation?.Dispose();
         _watchers.Dispose();
         _reconciliation.Dispose();
         _transfers.Dispose();

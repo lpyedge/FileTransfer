@@ -11,11 +11,11 @@
 - 複数 rule、複数 source root、複数 target root に対応。
 - target mode: `FirstAvailable` / `AllHealthyTargets`。
 - ready signal: `StableSize` / `RenameOnly` / `DoneFile`。
-- 既定の検証は軽量な `LengthAndTimestamp`。必要に応じて `Hash` を使用できます。
+- ファイルサイズと最終更新時刻で検証します。
 - パス単位の Latest-Wins スケジューリングにより、最新イベントを失わず重複を統合します。
 - reconciliation により、監視イベント漏れ、未転送 target、古い target を補修します。
 - 動的パスは memory LRU + append-only journal/snapshot で永続化します。
-- `skipInitialScan` は、起動時に既に存在していたファイルを `paths.stateDir/<ruleId>/initial-scan-skipped-files.journal` に記録します。journal を残している間はずっとスキップされ、後で削除すると過去にスキップされたファイルも再同期できます。
+- `skipInitialScan` の既定値は `true` です。起動時の走査で、最終更新時刻が起動前のファイルを `paths.stateDir/<ruleId>/initial-scan-skipped-files.journal` に記録します。journal を残すとスキップ状態が維持され、削除するとそれらのファイルが同期対象になります。
 - state/log ディレクトリを設定可能。
 - runtime ログは `auto` / `en` / `ja` / `zh-Hant` に対応。
 - Windows Service / Linux systemd での運用を想定しています。
@@ -120,7 +120,7 @@ FileTransfer --config appsettings.yaml
 - Linux/macOS: `$XDG_STATE_HOME/FileTransfer/...` または `~/.local/state/FileTransfer/...`
 
 初回スキップ journal は `paths.stateDir/<ruleId>/initial-scan-skipped-files.journal` に保存されます。
-このファイルを削除すると、過去にスキップされた起動時既存ファイルが再び同期対象になります。
+journal を削除すると、記録されたパスが同期対象になります。
 
 ### runtime ログ言語
 
@@ -142,35 +142,26 @@ Windows Service や systemd では、現在ログイン中のユーザーの言�
 | `FirstAvailable` | 最初に利用可能な target にのみコピーします。 |
 | `AllHealthyTargets` | 健全なすべての target にコピーします。復旧した target は reconciliation が補完します。 |
 
-`PrimaryAndBackup` は成功条件が曖昧だったため削除されています。
-
 ### ready signal
 
 | Mode | 用途 |
 |---|---|
 | `StableSize` | 既定値。ファイルサイズと更新日時が安定するまで待ちます。 |
 | `RenameOnly` | 作成側が一時ファイルを書き、完了後に rename する運用向け。 |
-| `DoneFile` | `file.csv.done` のような完了マーカーを待ちます。 |
+| `DoneFile` | `file.csv.done` のような完了マーカーと、source ファイルの安定確認が必要です。 |
 
-### verification mode
+### 検証
 
-| Mode | コスト | 備考 |
-|---|---:|---|
-| `LengthAndTimestamp` | 低 | 既定値、推奨。 |
-| `Hash` | 高 | より強い検証。NAS/SMB では負荷に注意。 |
+`LengthAndTimestamp` では、ファイルサイズが一致し、target の最終更新時刻が source 以上の場合に同期済みと判定します。
 
 ### 削除イベントと target 側の一時ファイル
 
-`watchEvents.deleted` は source 側の削除イベントを受け取るかどうかだけを制御します。
+source の削除を反映するには、watcher を有効にして `watchEvents.deleted: true` を設定します。`deleteSourceAfterCopy: true` の場合、source の削除イベントは処理対象外です。
 `backupDeletedTargetsToTrash` の既定値は `false` です。既定のままでは削除イベント時に runtime の削除状態だけを整理し、既存の target ファイルはその場に残します。対応する target ファイルを `.trash` へ退避したい場合だけ `true` を明示してください。
-
-target 状態は実際のコピー結果だけで更新されます。書き込み失敗は指数バックオフし、probe ファイルや ACL による事前判定は使用しません。
 
 コピーは固定長スナップショットを使用し、一意な同階層 `.tmp` staging を検証してから原子的に確定します。source 変更時は旧 generation を取り消します。`OverwriteExisting=false` と `DeleteSourceAfterCopy=true` の併用は無効です。
 
 ## Windows Service 登録
-
-`.bat` インストーラーは同梱しません。パスと設定ファイルを明示して登録してください。
 
 PowerShell:
 
@@ -257,8 +248,7 @@ dotnet test FileTransfer.sln -c Release --no-build
 - target root 内の任意の orphan file を削除する機能はありません。
 - 複数サービスインスタンス間の分散ロックは提供しません。
 - FileSystemWatcher はヒントとして扱い、reconciliation が復旧手段です。
-- `Hash` 検証は大きなファイルや NAS/SMB で負荷が高くなる可能性があります。
-- YAML schema は現在 `version: 2` です。破壊的変更は [CHANGELOG.md](CHANGELOG.md) に記録します。
+- YAML schema は `version: 2` です。
 
 ## 関連ファイル
 
@@ -267,3 +257,13 @@ dotnet test FileTransfer.sln -c Release --no-build
 - [CONTRIBUTING.md](CONTRIBUTING.md)
 - [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+
+## タイムアウト、一時ファイルの回収、ポーリング
+
+保護対象のファイルシステム操作には `ioTimeoutMs`、`copyStallTimeoutMs`、エンドポイントごとの上限 `maxAbandonedPerEndpoint` が適用されます。タイムアウト後も実行中の操作は上限に含まれます。バックオフ期間が終わると、エンドポイントに対して一度に 1 件の確認操作を許可します。
+
+転送、source の削除、`.trash` への移動、書き込み完了確認の再試行はキューに遅延登録されます。reconciliation の監視処理は、走査の進捗と `reconcileHardTimeoutMs` に基づいて停滞した走査を再開します。
+
+reconciliation が一覧を取得した target ディレクトリでは、ファイル名が `*.<32桁の16進数>.tmp` に一致する未登録の一時ファイルを、経過時間が `tmpMaxAgeMs` を超えた場合に回収します。サービス停止時には、登録済みの一時ファイルを時間制限内で削除できるよう試みます。
+
+`watcher: auto` は、Windows の UNC パスやネットワークドライブ、Linux の SMB/NFS マウントなど、検出したネットワーク上の source をポーリングします。`reconciliationIntervalMs` の指定がない場合、ポーリング専用モードでは 15 秒ごと、watcher を使用する場合は 60 秒ごとに reconciliation が実行されます。

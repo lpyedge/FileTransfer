@@ -12,7 +12,9 @@ rules:
     targetRoots:
       - \\NAS01\Shared
     targetMode: FirstAvailable
+    skipInitialScan: true
     backupDeletedTargetsToTrash: false
+    watcher: auto
     pathRules:
       - matchPattern: ^(?<date>\d{8})[\\/](?<file>.+)$
         targetTemplate: '{date}/{file}'
