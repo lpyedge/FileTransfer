@@ -67,9 +67,9 @@ public class ReleaseReadinessTests
         Assert.Contains("<OutputType>Exe</OutputType>", testProject, StringComparison.Ordinal);
         Assert.Contains("<UseMicrosoftTestingPlatformRunner>true</UseMicrosoftTestingPlatformRunner>", testProject, StringComparison.Ordinal);
         Assert.Contains("Microsoft.Testing.Extensions.TrxReport", testProject, StringComparison.Ordinal);
-        Assert.Contains("--report-trx", ci, StringComparison.Ordinal);
-        Assert.Contains("actions/upload-artifact@v7", ci, StringComparison.Ordinal);
-        Assert.DoesNotContain("actions/upload-artifact@v4", ci, StringComparison.Ordinal);
+        Assert.DoesNotContain("--report-trx", ci, StringComparison.Ordinal);
+        Assert.DoesNotContain("--results-directory", ci, StringComparison.Ordinal);
+        Assert.DoesNotContain("actions/upload-artifact", ci, StringComparison.Ordinal);
         Assert.DoesNotContain("--logger trx", ci, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -124,7 +124,7 @@ public class ReleaseReadinessTests
         foreach (var (runner, rid) in targets)
         {
             Assert.Matches($@"- os: {Regex.Escape(runner)}\s+rid: {Regex.Escape(rid)}\s", workflow);
-            Assert.Equal(2, Regex.Matches(workflow, Regex.Escape($"dist/FileTransfer-{rid}.zip")).Count);
+            Assert.Single(Regex.Matches(workflow, Regex.Escape($"dist/FileTransfer-{rid}.zip")));
         }
 
         Assert.Contains("scripts/test-native-publish.py", workflow, StringComparison.Ordinal);
@@ -133,8 +133,10 @@ public class ReleaseReadinessTests
         Assert.DoesNotContain(".tar.gz", workflow, StringComparison.Ordinal);
         Assert.Contains("cp -R examples", workflow, StringComparison.Ordinal);
         Assert.Contains("checksums.txt", workflow, StringComparison.Ordinal);
+        Assert.Single(Regex.Matches(workflow, "actions/upload-artifact@"));
         Assert.Contains("actions/upload-artifact@v7", workflow, StringComparison.Ordinal);
-        Assert.DoesNotContain("actions/upload-artifact@v4", workflow, StringComparison.Ordinal);
+        Assert.Contains("retention-days: 1", workflow, StringComparison.Ordinal);
+        Assert.DoesNotContain("name: release-assets", workflow, StringComparison.Ordinal);
     }
 
     [Fact]

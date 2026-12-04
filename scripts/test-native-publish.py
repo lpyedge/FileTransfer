@@ -103,7 +103,10 @@ logging:
 
     assert len(list(logs.glob("native*.log"))) <= 3
     records = [json.loads(line) for line in path_journal.read_text(encoding="utf-8-sig").splitlines()]
-    assert any(record.get("path") == str(destination) for record in records)
+    recorded_paths = [Path(record["path"]) for record in records if record.get("path")]
+    assert any(path.is_file() and path.samefile(destination) for path in recorded_paths), (
+        f"Journal does not identify the copied destination {destination!s}. Recorded paths: {recorded_paths!r}"
+    )
     destination.unlink()
 
     config.write_text(config_text.replace("skipInitialScan: true", "skipInitialScan: false"), encoding="utf-8")

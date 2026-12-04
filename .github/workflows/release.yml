@@ -62,6 +62,7 @@ jobs:
           name: ${{ matrix.rid }}
           path: artifacts/${{ matrix.rid }}/
           if-no-files-found: error
+          retention-days: 1
 
   release:
     needs: build-test-publish
@@ -95,18 +96,6 @@ jobs:
             (cd dist && zip -rq "FileTransfer-${rid}.zip" "FileTransfer-${rid}")
           done
           (cd dist && sha256sum FileTransfer-*.zip > checksums.txt)
-
-      - name: Upload workflow artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-assets
-          path: |
-            dist/FileTransfer-win-x64.zip
-            dist/FileTransfer-linux-x64.zip
-            dist/FileTransfer-linux-arm64.zip
-            dist/FileTransfer-osx-arm64.zip
-            dist/FileTransfer-win-arm64.zip
-            dist/checksums.txt
 
       - name: Create GitHub Release
         env:
