@@ -1,13 +1,13 @@
-internal sealed class ResolvedTargetPathStateStore : IDisposable
+using System.Text.Json.Serialization;
+
+internal sealed partial class ResolvedTargetPathStateStore : IDisposable
 {
     private const long DefaultCompactAfterBytes = 64L * 1024L * 1024L;
     private const int WriteBatchSize = 1024;
     private const int DefaultJournalQueueCapacity = 8192;
-    private static readonly System.Text.Json.JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase,
-        WriteIndented = false
-    };
+    [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+    [JsonSerializable(typeof(JournalRecord))]
+    private sealed partial class ResolvedTargetJournalJsonContext : System.Text.Json.Serialization.JsonSerializerContext;
 
     private readonly ILogger _logger;
     private readonly string _snapshotPath;
@@ -213,7 +213,7 @@ internal sealed class ResolvedTargetPathStateStore : IDisposable
                 continue;
             }
 
-            var record = System.Text.Json.JsonSerializer.Deserialize<JournalRecord>(line, JsonOptions);
+            var record = System.Text.Json.JsonSerializer.Deserialize(line, ResolvedTargetJournalJsonContext.Default.JournalRecord);
             if (record is null)
             {
                 continue;
@@ -403,7 +403,7 @@ internal sealed class ResolvedTargetPathStateStore : IDisposable
         }
 
         var lines = records
-            .Select(record => System.Text.Json.JsonSerializer.Serialize(record, JsonOptions))
+            .Select(record => System.Text.Json.JsonSerializer.Serialize(record, ResolvedTargetJournalJsonContext.Default.JournalRecord))
             .ToArray();
 
         lock (_fileSync)
@@ -443,7 +443,7 @@ internal sealed class ResolvedTargetPathStateStore : IDisposable
                 {
                     foreach (var entry in _latest.Values.OrderBy(entry => entry.RuleId, StringComparer.Ordinal).ThenBy(entry => entry.SourceRoot, PathKeyComparer.Comparer).ThenBy(entry => entry.TargetRoot, PathKeyComparer.Comparer))
                     {
-                        writer.WriteLine(System.Text.Json.JsonSerializer.Serialize(JournalRecord.FromEntry("upsert", entry), JsonOptions));
+                        writer.WriteLine(System.Text.Json.JsonSerializer.Serialize(JournalRecord.FromEntry("upsert", entry), ResolvedTargetJournalJsonContext.Default.JournalRecord));
                     }
                 }
 

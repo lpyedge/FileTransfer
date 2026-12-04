@@ -64,12 +64,30 @@ builder.Services.AddLogging(logging =>
         options.SingleLine = true;
         options.TimestampFormat = "yyyy-MM-dd HH:mm:ss ";
     });
-    logging.AddFile(builder.Configuration.GetSection("Logging:File"), options =>
+    var fileSection = builder.Configuration.GetSection("Logging:File");
+    var nestedFileSection = fileSection.GetSection("File");
+    if (nestedFileSection.Exists() || !string.IsNullOrEmpty(fileSection["Path"]))
     {
-        options.FormatLogFileName = fileName => appPaths.ResolveLogFile(fileName);
-    });
+        var fileConfig = new FileLoggerConfig();
+        (nestedFileSection.Exists() ? nestedFileSection : fileSection).Bind(fileConfig);
+        if (!string.IsNullOrWhiteSpace(fileConfig.Path))
+        {
+            logging.AddFile(fileConfig.Path, options =>
+            {
+                options.Append = fileConfig.Append;
+                options.MinLevel = fileConfig.MinLevel;
+                options.FileSizeLimitBytes = fileConfig.FileSizeLimitBytes;
+                options.MaxRollingFiles = fileConfig.MaxRollingFiles;
+                options.IncludeScopes = fileConfig.IncludeScopes;
+                options.FormatLogFileName = appPaths.ResolveLogFile;
+            });
+        }
+    }
 #if WINDOWS_SERVICE
-    logging.AddEventLog();
+    if (OperatingSystem.IsWindows())
+    {
+        logging.AddEventLog();
+    }
 #endif
 });
 

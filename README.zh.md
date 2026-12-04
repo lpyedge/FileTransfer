@@ -24,8 +24,11 @@
 
 請從 GitHub Releases 下載：
 
+- `FileTransfer-linux-x64.zip`
+- `FileTransfer-linux-arm64.zip`
+- `FileTransfer-osx-arm64.zip`
 - `FileTransfer-win-x64.zip`
-- `FileTransfer-linux-x64.tar.gz`
+- `FileTransfer-win-arm64.zip`
 - `checksums.txt`
 
 檢查 SHA256：
@@ -35,7 +38,9 @@ Get-FileHash .\FileTransfer-win-x64.zip -Algorithm SHA256
 ```
 
 ```bash
-sha256sum FileTransfer-linux-x64.tar.gz
+sha256sum FileTransfer-linux-x64.zip
+# macOS
+shasum -a 256 FileTransfer-osx-arm64.zip
 ```
 
 ## 授權與商用
@@ -47,8 +52,9 @@ FileTransfer 採用 [MIT License](LICENSE)，允許商用。
 
 | 場景 | 狀態 |
 |---|---|
-| Windows x64 service | 支援 |
-| Linux x64 systemd service | 支援 |
+| Windows x64 / arm64 service | 支援 |
+| Linux x64 / arm64 systemd service | 支援 |
+| macOS Apple Silicon 命令列 | 支援 |
 | 從原始碼建置 | 需要 .NET 10 SDK |
 | Release binaries | self-contained，通常不需要另外安裝 .NET runtime |
 
@@ -235,11 +241,28 @@ journalctl -u filetransfer -f
 ```bash
 dotnet restore FileTransfer.sln
 dotnet build FileTransfer.sln -c Release
-dotnet test FileTransfer.sln -c Release --no-build
+dotnet test --solution FileTransfer.sln -c Release --no-build
 ```
 
 本倉庫透過 `global.json` 使用 Microsoft.Testing.Platform，因此 CI 與本機 `dotnet test` 會使用 .NET 10 原生測試執行器。
 
+
+### Native AOT 發佈
+
+使用 .NET 10 SDK 在目標作業系統與架構上發佈。Windows 需要 Visual Studio C++ 建置工具，Linux 需要 Clang 和 zlib 開發檔，macOS 需要 Xcode 命令列工具。
+
+```powershell
+dotnet publish FileTransfer/FileTransfer.csproj -c Release -r win-x64 -o publish/win-x64
+dotnet publish FileTransfer/FileTransfer.csproj -c Release -r win-arm64 -o publish/win-arm64
+```
+
+```bash
+dotnet publish FileTransfer/FileTransfer.csproj -c Release -r linux-x64 -o publish/linux-x64
+dotnet publish FileTransfer/FileTransfer.csproj -c Release -r linux-arm64 -o publish/linux-arm64
+dotnet publish FileTransfer/FileTransfer.csproj -c Release -r osx-arm64 -o publish/osx-arm64
+```
+
+部署時一起安裝執行檔和 `ja/`、`zh-Hant/` 語系資源目錄。替換既有安裝前先停止服務，並沿用目前的 YAML、狀態目錄與服務帳號。相對狀態及日誌路徑以執行檔所在目錄為基準。
 
 ## 非目標與限制
 

@@ -1,10 +1,10 @@
-internal sealed class InitialScanSkipStateStore : IDisposable
+using System.Text.Json.Serialization;
+
+internal sealed partial class InitialScanSkipStateStore : IDisposable
 {
-    private static readonly System.Text.Json.JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase,
-        WriteIndented = false
-    };
+    [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+    [JsonSerializable(typeof(JournalRecord))]
+    private sealed partial class InitialScanJournalJsonContext : System.Text.Json.Serialization.JsonSerializerContext;
 
     private readonly ILogger _logger;
     private readonly string _journalPath;
@@ -147,7 +147,7 @@ internal sealed class InitialScanSkipStateStore : IDisposable
                         continue;
                     }
 
-                    var record = System.Text.Json.JsonSerializer.Deserialize<JournalRecord>(line, JsonOptions);
+                    var record = System.Text.Json.JsonSerializer.Deserialize(line, InitialScanJournalJsonContext.Default.JournalRecord);
                     if (record is { Op: "skip" } && record.ToEntry() is { } entry)
                     {
                         _entries[BuildKey(entry.RuntimeId, entry.SourcePath)] = entry;
@@ -184,7 +184,7 @@ internal sealed class InitialScanSkipStateStore : IDisposable
         lock (_fileSync)
         {
             EnsureStateDirectory();
-            File.AppendAllText(_journalPath, System.Text.Json.JsonSerializer.Serialize(record, JsonOptions) + Environment.NewLine, System.Text.Encoding.UTF8);
+            File.AppendAllText(_journalPath, System.Text.Json.JsonSerializer.Serialize(record, InitialScanJournalJsonContext.Default.JournalRecord) + Environment.NewLine, System.Text.Encoding.UTF8);
         }
     }
 

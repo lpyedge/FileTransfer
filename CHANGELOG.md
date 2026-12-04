@@ -6,6 +6,9 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Publish .NET 10 Native AOT ZIP packages for Linux x64 and arm64, macOS arm64, and Windows x64 and arm64.
+- Generate JSON serialization metadata for both state journals and bind file logging settings at compile time.
+
 - Added `IRemoteFs` + `IoGuard` abandon-on-timeout wrapper with half-open single-probe circuit breaking (`TryAcquireProbe`) and per-endpoint abandoned I/O cap (`maxAbandonedPerEndpoint`).
 - Replaced all in-worker sleep/retry loops (transfer, source deletion, trash move, and `StableSize` readiness checks) with single-attempt work items and off-worker delayed requeue (`RequestCopyAfter`).
 - Added reconciliation watchdog with heartbeat, hard timeout (`reconcileHardTimeoutMs`), and epoch fencing so hung network enumerations auto-recover.

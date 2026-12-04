@@ -24,8 +24,11 @@
 
 GitHub Releases から取得してください。
 
+- `FileTransfer-linux-x64.zip`
+- `FileTransfer-linux-arm64.zip`
+- `FileTransfer-osx-arm64.zip`
 - `FileTransfer-win-x64.zip`
-- `FileTransfer-linux-x64.tar.gz`
+- `FileTransfer-win-arm64.zip`
 - `checksums.txt`
 
 チェックサム確認例:
@@ -35,7 +38,9 @@ Get-FileHash .\FileTransfer-win-x64.zip -Algorithm SHA256
 ```
 
 ```bash
-sha256sum FileTransfer-linux-x64.tar.gz
+sha256sum FileTransfer-linux-x64.zip
+# macOS
+shasum -a 256 FileTransfer-osx-arm64.zip
 ```
 
 ## ライセンスと商用利用
@@ -47,8 +52,9 @@ FileTransfer は [MIT License](LICENSE) です。商用利用も可能です。
 
 | 用途 | 状態 |
 |---|---|
-| Windows x64 service | 対応 |
-| Linux x64 systemd service | 対応 |
+| Windows x64 / arm64 service | 対応 |
+| Linux x64 / arm64 systemd service | 対応 |
+| Apple Silicon 搭載 Mac の CLI | 対応 |
 | ソースからビルド | .NET 10 SDK が必要 |
 | Release binaries | self-contained。通常は .NET runtime の別途インストール不要 |
 
@@ -236,11 +242,28 @@ journalctl -u filetransfer -f
 ```bash
 dotnet restore FileTransfer.sln
 dotnet build FileTransfer.sln -c Release
-dotnet test FileTransfer.sln -c Release --no-build
+dotnet test --solution FileTransfer.sln -c Release --no-build
 ```
 
 このリポジトリは `global.json` で Microsoft.Testing.Platform を使用します。CI とローカルの `dotnet test` は .NET 10 ネイティブのテストランナーで実行されます。
 
+
+### Native AOT の発行
+
+.NET 10 SDK を使用して、対象の OS とアーキテクチャで発行します。Windows では Visual Studio C++ ビルドツール、Linux では Clang と zlib の開発ファイル、macOS では Xcode コマンドラインツールが必要です。
+
+```powershell
+dotnet publish FileTransfer/FileTransfer.csproj -c Release -r win-x64 -o publish/win-x64
+dotnet publish FileTransfer/FileTransfer.csproj -c Release -r win-arm64 -o publish/win-arm64
+```
+
+```bash
+dotnet publish FileTransfer/FileTransfer.csproj -c Release -r linux-x64 -o publish/linux-x64
+dotnet publish FileTransfer/FileTransfer.csproj -c Release -r linux-arm64 -o publish/linux-arm64
+dotnet publish FileTransfer/FileTransfer.csproj -c Release -r osx-arm64 -o publish/osx-arm64
+```
+
+実行ファイルと `ja/`、`zh-Hant/` の言語リソースディレクトリを一緒に配置します。既存のインストールを置き換えるときはサービスを停止し、使用中の YAML、状態ディレクトリ、サービスアカウントを引き継ぎます。状態とログの相対パスは実行ファイルのディレクトリを基準に解決します。
 
 ## 非目標・制限
 

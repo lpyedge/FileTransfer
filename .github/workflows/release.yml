@@ -6,11 +6,25 @@ on:
       - 'v*.*.*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-test-publish:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rid: linux-x64
+          - os: ubuntu-24.04-arm
+            rid: linux-arm64
+          - os: macos-15
+            rid: osx-arm64
+          - os: windows-latest
+            rid: win-x64
+          - os: windows-11-arm
+            rid: win-arm64
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -27,36 +41,60 @@ jobs:
         run: dotnet build FileTransfer.sln -c Release --no-restore
 
       - name: Test
-        run: dotnet test FileTransfer.sln -c Release --no-build
+        run: dotnet test --solution FileTransfer.sln -c Release --no-build
 
-      - name: Publish Windows x64
-        run: dotnet publish FileTransfer/FileTransfer.csproj -c Release -r win-x64 -o artifacts/win-x64
+      - name: Publish Native AOT
+        run: dotnet publish FileTransfer/FileTransfer.csproj -c Release -r ${{ matrix.rid }} -o artifacts/${{ matrix.rid }}
 
-      - name: Publish Linux x64
-        run: dotnet publish FileTransfer/FileTransfer.csproj -c Release -r linux-x64 -o artifacts/linux-x64
+      - name: Smoke test published binary
+        shell: pwsh
+        run: |
+          if ($IsWindows) {
+            chcp 65001 | Out-Null
+            python scripts/test-native-publish.py artifacts/${{ matrix.rid }}
+          } else {
+            python3 scripts/test-native-publish.py artifacts/${{ matrix.rid }}
+          }
+
+      - name: Upload published binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.rid }}
+          path: artifacts/${{ matrix.rid }}/
+          if-no-files-found: error
+
+  release:
+    needs: build-test-publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download published binaries
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
 
       - name: Prepare release assets
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist/FileTransfer-win-x64 dist/FileTransfer-linux-x64
-          cp -R artifacts/win-x64/* dist/FileTransfer-win-x64/
-          cp -R artifacts/linux-x64/* dist/FileTransfer-linux-x64/
-          cp README.md README.ja.md README.zh.md LICENSE THIRD-PARTY-NOTICES.md CHANGELOG.md SECURITY.md dist/FileTransfer-win-x64/
-          cp README.md README.ja.md README.zh.md LICENSE THIRD-PARTY-NOTICES.md CHANGELOG.md SECURITY.md dist/FileTransfer-linux-x64/
-          cp -R examples dist/FileTransfer-win-x64/
-          cp -R examples dist/FileTransfer-linux-x64/
-          (cd dist && zip -r FileTransfer-win-x64.zip FileTransfer-win-x64 >/dev/null)
-          (cd dist && tar -czf FileTransfer-linux-x64.tar.gz FileTransfer-linux-x64)
-          (cd dist && sha256sum FileTransfer-win-x64.zip FileTransfer-linux-x64.tar.gz > checksums.txt)
-
-      - name: Smoke test published binaries
-        shell: bash
-        run: |
-          set -euo pipefail
-          chmod +x artifacts/linux-x64/FileTransfer
-          artifacts/linux-x64/FileTransfer --version
-          artifacts/linux-x64/FileTransfer --validate --config artifacts/linux-x64/appsettings.yaml
+          rids=(linux-x64 linux-arm64 osx-arm64 win-x64 win-arm64)
+          release_files=(README.md README.ja.md README.zh.md LICENSE THIRD-PARTY-NOTICES.md CHANGELOG.md SECURITY.md)
+          for rid in "${rids[@]}"; do
+            package_dir="dist/FileTransfer-${rid}"
+            mkdir -p "$package_dir"
+            cp -R "artifacts/${rid}/." "$package_dir/"
+            if [[ "$rid" == linux-* || "$rid" == osx-* ]]; then
+              chmod +x "$package_dir/FileTransfer"
+            fi
+            cp "${release_files[@]}" "$package_dir/"
+            cp -R examples "$package_dir/"
+            (cd dist && zip -rq "FileTransfer-${rid}.zip" "FileTransfer-${rid}")
+          done
+          (cd dist && sha256sum FileTransfer-*.zip > checksums.txt)
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v7
@@ -64,7 +102,10 @@ jobs:
           name: release-assets
           path: |
             dist/FileTransfer-win-x64.zip
-            dist/FileTransfer-linux-x64.tar.gz
+            dist/FileTransfer-linux-x64.zip
+            dist/FileTransfer-linux-arm64.zip
+            dist/FileTransfer-osx-arm64.zip
+            dist/FileTransfer-win-arm64.zip
             dist/checksums.txt
 
       - name: Create GitHub Release
@@ -73,7 +114,10 @@ jobs:
         run: |
           gh release create "${GITHUB_REF_NAME}" \
             dist/FileTransfer-win-x64.zip \
-            dist/FileTransfer-linux-x64.tar.gz \
+            dist/FileTransfer-linux-x64.zip \
+            dist/FileTransfer-linux-arm64.zip \
+            dist/FileTransfer-osx-arm64.zip \
+            dist/FileTransfer-win-arm64.zip \
             dist/checksums.txt \
             --title "FileTransfer ${GITHUB_REF_NAME}" \
             --notes-file CHANGELOG.md

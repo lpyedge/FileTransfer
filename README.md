@@ -24,8 +24,11 @@ Languages: **English** | [日本語](README.ja.md) | [繁體中文](README.zh.md
 
 Download release packages from GitHub Releases:
 
+- `FileTransfer-linux-x64.zip`
+- `FileTransfer-linux-arm64.zip`
+- `FileTransfer-osx-arm64.zip`
 - `FileTransfer-win-x64.zip`
-- `FileTransfer-linux-x64.tar.gz`
+- `FileTransfer-win-arm64.zip`
 - `checksums.txt`
 
 Verify checksums before deployment:
@@ -35,7 +38,9 @@ Get-FileHash .\FileTransfer-win-x64.zip -Algorithm SHA256
 ```
 
 ```bash
-sha256sum FileTransfer-linux-x64.tar.gz
+sha256sum FileTransfer-linux-x64.zip
+# macOS
+shasum -a 256 FileTransfer-osx-arm64.zip
 ```
 
 ## License and commercial use
@@ -47,8 +52,9 @@ See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for direct dependency notic
 
 | Scenario | Status |
 |---|---|
-| Windows x64 service | Supported |
-| Linux x64 systemd service | Supported |
+| Windows x64 / arm64 service | Supported |
+| Linux x64 / arm64 systemd service | Supported |
+| Apple Silicon macOS CLI | Supported |
 | Build from source | .NET 10 SDK required |
 | Release binaries | Self-contained; .NET runtime installation is not required |
 
@@ -247,18 +253,28 @@ journalctl -u filetransfer -f
 ```bash
 dotnet restore FileTransfer.sln
 dotnet build FileTransfer.sln -c Release
-dotnet test FileTransfer.sln -c Release --no-build
+dotnet test --solution FileTransfer.sln -c Release --no-build
 ```
 
 The repository uses Microsoft.Testing.Platform through `global.json`, so CI and local `dotnet test` use the .NET 10 native test runner.
 
 
-Publish release-style binaries:
+### Native AOT publishing
+
+Publish with the .NET 10 SDK on the target operating system and architecture. Windows requires the Visual Studio C++ build tools, Linux requires Clang and zlib development files, and macOS requires the Xcode command-line tools.
+
+```powershell
+dotnet publish FileTransfer/FileTransfer.csproj -c Release -r win-x64 -o publish/win-x64
+dotnet publish FileTransfer/FileTransfer.csproj -c Release -r win-arm64 -o publish/win-arm64
+```
 
 ```bash
-dotnet publish FileTransfer/FileTransfer.csproj -c Release -r win-x64 -o publish/win-x64
 dotnet publish FileTransfer/FileTransfer.csproj -c Release -r linux-x64 -o publish/linux-x64
+dotnet publish FileTransfer/FileTransfer.csproj -c Release -r linux-arm64 -o publish/linux-arm64
+dotnet publish FileTransfer/FileTransfer.csproj -c Release -r osx-arm64 -o publish/osx-arm64
 ```
+
+Deploy the executable and its `ja/` and `zh-Hant/` resource directories together. When replacing an installation, stop the service and keep the active YAML, state directory, and service account. Relative state and log paths are resolved from the executable directory.
 
 ## Non-goals and limitations
 
