@@ -3,7 +3,10 @@ using System.Resources;
 
 internal static class LogText
 {
-    private static readonly ResourceManager ResourceManager = new("FileTransfer.Localization.LogMessages", Assembly.GetExecutingAssembly());
+    private static readonly Assembly MainAssembly = Assembly.GetExecutingAssembly();
+    private static readonly ResourceManager English = new("FileTransfer.Localization.LogMessages", MainAssembly);
+    private static readonly ResourceManager Japanese = new("FileTransfer.Localization.LogMessages.ja", MainAssembly);
+    private static readonly ResourceManager TraditionalChinese = new("FileTransfer.Localization.LogMessages.zh-Hant", MainAssembly);
 
     public static string Get(string key)
     {
@@ -12,9 +15,30 @@ internal static class LogText
             return string.Empty;
         }
 
-        return ResourceManager.GetString(key, CultureInfo.CurrentUICulture)
-            ?? ResourceManager.GetString(key, CultureInfo.InvariantCulture)
-            ?? key;
+        var culture = CultureInfo.CurrentUICulture;
+        while (!culture.Equals(CultureInfo.InvariantCulture))
+        {
+            if (string.Equals(culture.Name, "ja", StringComparison.OrdinalIgnoreCase))
+            {
+                var value = Japanese.GetString(key, CultureInfo.InvariantCulture);
+                if (value is not null)
+                {
+                    return value;
+                }
+            }
+            else if (string.Equals(culture.Name, "zh-Hant", StringComparison.OrdinalIgnoreCase))
+            {
+                var value = TraditionalChinese.GetString(key, CultureInfo.InvariantCulture);
+                if (value is not null)
+                {
+                    return value;
+                }
+            }
+
+            culture = culture.Parent;
+        }
+
+        return English.GetString(key, CultureInfo.InvariantCulture) ?? key;
     }
 }
 

@@ -263,7 +263,6 @@ dotnet publish FileTransfer/FileTransfer.csproj -c Release -r linux-arm64 -o pub
 dotnet publish FileTransfer/FileTransfer.csproj -c Release -r osx-arm64 -o publish/osx-arm64
 ```
 
-実行ファイルと `ja/`、`zh-Hant/` の言語リソースディレクトリを一緒に配置します。既存のインストールを置き換えるときはサービスを停止し、使用中の YAML、状態ディレクトリ、サービスアカウントを引き継ぎます。状態とログの相対パスは実行ファイルのディレクトリを基準に解決します。
 
 ## 非目標・制限
 

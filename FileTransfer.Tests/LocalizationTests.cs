@@ -17,15 +17,27 @@ public class LocalizationTests
         Assert.Equal(expectedMessage, LogText.Get("ServiceStarted"));
     }
 
-    [Fact]
-    public void RuntimeLanguage_AutoFollowsCurrentUiCulture()
+    [Theory]
+    [InlineData("ja-JP", "ja", "サービスが正常に起動しました。")]
+    [InlineData("zh-TW", "zh-Hant", "服務已成功啟動。")]
+    [InlineData("zh-CN", "zh-Hant", "Service started successfully.")]
+    public void RuntimeLanguage_AutoFollowsCurrentUiCulture(string currentCulture, string expectedLanguage, string expectedMessage)
     {
-        using var culture = TestCultureScope.Use("ja-JP");
+        using var culture = TestCultureScope.Use(currentCulture);
 
         var selected = RuntimeLanguage.Apply("auto");
 
-        Assert.Equal("ja", selected);
-        Assert.Equal("サービスが正常に起動しました。", LogText.Get("ServiceStarted"));
+        Assert.Equal(expectedLanguage, selected);
+        Assert.Equal(expectedMessage, LogText.Get("ServiceStarted"));
+    }
+
+    [Fact]
+    public void LogResources_AreEmbeddedInMainAssembly()
+    {
+        var resources = typeof(LogText).Assembly.GetManifestResourceNames();
+
+        Assert.Contains("FileTransfer.Localization.LogMessages.ja.resources", resources);
+        Assert.Contains("FileTransfer.Localization.LogMessages.zh-Hant.resources", resources);
     }
 
     [Fact]

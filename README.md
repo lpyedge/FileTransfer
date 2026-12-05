@@ -274,7 +274,6 @@ dotnet publish FileTransfer/FileTransfer.csproj -c Release -r linux-arm64 -o pub
 dotnet publish FileTransfer/FileTransfer.csproj -c Release -r osx-arm64 -o publish/osx-arm64
 ```
 
-Deploy the executable and its `ja/` and `zh-Hant/` resource directories together. When replacing an installation, stop the service and keep the active YAML, state directory, and service account. Relative state and log paths are resolved from the executable directory.
 
 ## Non-goals and limitations
 

@@ -131,7 +131,10 @@ public class ReleaseReadinessTests
         Assert.Contains("\"--validate\", \"--config\"", smokeTest, StringComparison.Ordinal);
         Assert.Contains("chmod +x", workflow, StringComparison.Ordinal);
         Assert.DoesNotContain(".tar.gz", workflow, StringComparison.Ordinal);
-        Assert.Contains("cp -R examples", workflow, StringComparison.Ordinal);
+        Assert.Contains("Copy-Item -LiteralPath", workflow, StringComparison.Ordinal);
+        Assert.Contains("release/${{ matrix.rid }}", workflow, StringComparison.Ordinal);
+        Assert.Contains("examples/all-healthy-targets.yaml examples/done-file.yaml", workflow, StringComparison.Ordinal);
+        Assert.DoesNotContain("cp -R examples", workflow, StringComparison.Ordinal);
         Assert.Contains("checksums.txt", workflow, StringComparison.Ordinal);
         Assert.Single(Regex.Matches(workflow, "actions/upload-artifact@"));
         Assert.Contains("actions/upload-artifact@v7", workflow, StringComparison.Ordinal);

@@ -262,7 +262,6 @@ dotnet publish FileTransfer/FileTransfer.csproj -c Release -r linux-arm64 -o pub
 dotnet publish FileTransfer/FileTransfer.csproj -c Release -r osx-arm64 -o publish/osx-arm64
 ```
 
-部署時一起安裝執行檔和 `ja/`、`zh-Hant/` 語系資源目錄。替換既有安裝前先停止服務，並沿用目前的 YAML、狀態目錄與服務帳號。相對狀態及日誌路徑以執行檔所在目錄為基準。
 
 ## 非目標與限制
 

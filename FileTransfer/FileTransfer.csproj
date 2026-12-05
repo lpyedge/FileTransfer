@@ -12,9 +12,9 @@
     <AssemblyName>FileTransfer</AssemblyName>
     <Product>FileTransfer</Product>
     <Description>YAML-only multi-rule file transfer worker service</Description>
-    <Version>1.0.0</Version>
-    <FileVersion>1.0.0.0</FileVersion>
-    <InformationalVersion>1.0.0</InformationalVersion>
+    <Version>1.0.1</Version>
+    <FileVersion>1.0.1.0</FileVersion>
+    <InformationalVersion>1.0.1</InformationalVersion>
     <Authors>FileTransfer contributors</Authors>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
   </PropertyGroup>
@@ -64,6 +64,21 @@
     <!-- Local/private deployment files are intentionally never copied or published. -->
     <None Remove="appsettings.*.local.yaml" />
     <Content Remove="appsettings.*.local.yaml" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Update="Localization/LogMessages.resx">
+      <WithCulture>false</WithCulture>
+      <LogicalName>FileTransfer.Localization.LogMessages.resources</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Update="Localization/LogMessages.ja.resx">
+      <WithCulture>false</WithCulture>
+      <LogicalName>FileTransfer.Localization.LogMessages.ja.resources</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Update="Localization/LogMessages.zh-Hant.resx">
+      <WithCulture>false</WithCulture>
+      <LogicalName>FileTransfer.Localization.LogMessages.zh-Hant.resources</LogicalName>
+    </EmbeddedResource>
   </ItemGroup>
 
   <ItemGroup>

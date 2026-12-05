@@ -46,21 +46,32 @@ jobs:
       - name: Publish Native AOT
         run: dotnet publish FileTransfer/FileTransfer.csproj -c Release -r ${{ matrix.rid }} -o artifacts/${{ matrix.rid }}
 
+      - name: Stage release files
+        shell: pwsh
+        run: |
+          $source = "artifacts/${{ matrix.rid }}"
+          $target = "release/${{ matrix.rid }}"
+          New-Item -ItemType Directory -Force $target | Out-Null
+          $executable = if ($IsWindows) { "FileTransfer.exe" } else { "FileTransfer" }
+          Copy-Item -LiteralPath (Join-Path $source $executable) -Destination $target -ErrorAction Stop
+          Copy-Item -LiteralPath (Join-Path $source "appsettings.yaml") -Destination $target -ErrorAction Stop
+          Copy-Item -LiteralPath (Join-Path $source "appsettings.full.yaml") -Destination $target -ErrorAction Stop
+
       - name: Smoke test published binary
         shell: pwsh
         run: |
           if ($IsWindows) {
             chcp 65001 | Out-Null
-            python scripts/test-native-publish.py artifacts/${{ matrix.rid }}
+            python scripts/test-native-publish.py release/${{ matrix.rid }}
           } else {
-            python3 scripts/test-native-publish.py artifacts/${{ matrix.rid }}
+            python3 scripts/test-native-publish.py release/${{ matrix.rid }}
           }
 
       - name: Upload published binary
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.rid }}
-          path: artifacts/${{ matrix.rid }}/
+          path: release/${{ matrix.rid }}/
           if-no-files-found: error
           retention-days: 1
 
@@ -84,6 +95,7 @@ jobs:
           set -euo pipefail
           rids=(linux-x64 linux-arm64 osx-arm64 win-x64 win-arm64)
           release_files=(README.md README.ja.md README.zh.md LICENSE THIRD-PARTY-NOTICES.md CHANGELOG.md SECURITY.md)
+          examples=(examples/all-healthy-targets.yaml examples/done-file.yaml)
           for rid in "${rids[@]}"; do
             package_dir="dist/FileTransfer-${rid}"
             mkdir -p "$package_dir"
@@ -92,7 +104,8 @@ jobs:
               chmod +x "$package_dir/FileTransfer"
             fi
             cp "${release_files[@]}" "$package_dir/"
-            cp -R examples "$package_dir/"
+            mkdir -p "$package_dir/examples"
+            cp "${examples[@]}" "$package_dir/examples/"
             (cd dist && zip -rq "FileTransfer-${rid}.zip" "FileTransfer-${rid}")
           done
           (cd dist && sha256sum FileTransfer-*.zip > checksums.txt)
